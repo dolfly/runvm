@@ -71,6 +71,121 @@ func TestWebbrainToolUnknownAction(t *testing.T) {
 	}
 }
 
+func TestWebbrainOpsMapping(t *testing.T) {
+	maxDepth := 5
+	maxChars := 1000
+	repeat := 2
+	clear := true
+	checked := true
+	x, y := 10, 20
+	cases := []struct {
+		name string
+		in   webbrainAction
+		want []webbrainOp
+	}{
+		{"page", webbrainAction{Action: "page"}, []webbrainOp{{content: "get_page_info"}}},
+		{"interactive", webbrainAction{Action: "interactive"}, []webbrainOp{{content: "get_interactive_elements"}}},
+		{"tree", webbrainAction{Action: "tree", Filter: "interactive", MaxDepth: &maxDepth, MaxChars: &maxChars, RefID: "ref_1"},
+			[]webbrainOp{{content: "get_accessibility_tree", params: map[string]any{"filter": "interactive", "maxDepth": 5, "maxChars": 1000, "ref_id": "ref_1"}}}},
+		{"snapshot", webbrainAction{Action: "snapshot", MaxChars: &maxChars},
+			[]webbrainOp{
+				{content: "get_page_info"},
+				{content: "get_accessibility_tree", params: map[string]any{"filter": "interactive", "maxDepth": 12, "maxChars": 1000}},
+			}},
+		{"click ref", webbrainAction{Action: "click", RefID: "ref_2"},
+			[]webbrainOp{{content: "click_ax", params: map[string]any{"ref_id": "ref_2"}}}},
+		{"click text", webbrainAction{Action: "click", Text: "Save", TextMatch: "contains"},
+			[]webbrainOp{{content: "click", params: map[string]any{"text": "Save", "textMatch": "contains"}}}},
+		{"click coords", webbrainAction{Action: "click", X: &x, Y: &y},
+			[]webbrainOp{{content: "click", params: map[string]any{"x": 10, "y": 20}}}},
+		{"type", webbrainAction{Action: "type", RefID: "ref_3", Text: "hi", Clear: &clear},
+			[]webbrainOp{{content: "type", params: map[string]any{"ref_id": "ref_3", "text": "hi", "clear": true}}}},
+		{"press", webbrainAction{Action: "press", Key: "Enter", Repeat: &repeat},
+			[]webbrainOp{{content: "press_keys", params: map[string]any{"key": "Enter", "repeat": 2}}}},
+		{"scroll", webbrainAction{Action: "scroll", X: &x},
+			[]webbrainOp{{content: "scroll", params: map[string]any{"x": 10}}}},
+		{"check", webbrainAction{Action: "check", RefID: "ref_4", Checked: &checked},
+			[]webbrainOp{{content: "set_checked", params: map[string]any{"ref_id": "ref_4", "checked": true}}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := webbrainOps(tc.in)
+			if err != nil {
+				t.Fatalf("webbrainOps(%+v) error: %v", tc.in, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("webbrainOps(%+v) = %d ops, want %d", tc.in, len(got), len(tc.want))
+			}
+			for i := range got {
+				if got[i].content != tc.want[i].content {
+					t.Errorf("op[%d].content = %q, want %q", i, got[i].content, tc.want[i].content)
+				}
+				wantJSON, _ := json.Marshal(tc.want[i].params)
+				gotJSON, _ := json.Marshal(got[i].params)
+				if string(gotJSON) != string(wantJSON) {
+					t.Errorf("op[%d].params = %s, want %s", i, gotJSON, wantJSON)
+				}
+			}
+		})
+	}
+}
+
+func TestWebbrainOpsErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		in   webbrainAction
+	}{
+		{"unknown", webbrainAction{Action: "nope"}},
+		{"press missing key", webbrainAction{Action: "press"}},
+		{"check missing ref", webbrainAction{Action: "check"}},
+		{"batch is not an op", webbrainAction{Action: "batch"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := webbrainOps(tc.in); err == nil {
+				t.Errorf("webbrainOps(%+v) should error", tc.in)
+			}
+		})
+	}
+}
+
+func TestWebbrainBatchValidation(t *testing.T) {
+	_, set := New("test", Limits{})
+	id := set.H5.Add(nil) // batch validation is pre-browser; a real session never runs
+
+	steps := func(n int) string {
+		out := "["
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				out += ","
+			}
+			out += `{"action":"click","ref_id":"ref_1"}`
+		}
+		return out + "]"
+	}
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty steps", `{"session":"` + id + `","action":"batch","steps":[]}`},
+		{"nested batch", `{"session":"` + id + `","action":"batch","steps":[{"action":"batch","steps":[]}]}`},
+		{"too many steps", `{"session":"` + id + `","action":"batch","steps":` + steps(21) + `}`},
+		{"delay too long", `{"session":"` + id + `","action":"batch","steps":[{"action":"delay","milliseconds":10001}]}`},
+		{"delay non-positive", `{"session":"` + id + `","action":"batch","steps":[{"action":"delay","milliseconds":0}]}`},
+		{"unknown action", `{"session":"` + id + `","action":"batch","steps":[{"action":"nope"}]}`},
+		{"missing step action", `{"session":"` + id + `","action":"batch","steps":[{"ref_id":"ref_1"}]}`},
+		{"press missing key", `{"session":"` + id + `","action":"batch","steps":[{"action":"press"}]}`},
+		{"check missing ref", `{"session":"` + id + `","action":"batch","steps":[{"action":"check"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := set.webbrainTool(context.Background(), json.RawMessage(tc.body)); err == nil {
+				t.Errorf("batch %s should error", tc.name)
+			}
+		})
+	}
+}
+
 func TestToolsRegistered(t *testing.T) {
 	srv, _ := New("test", Limits{})
 	want := []string{
