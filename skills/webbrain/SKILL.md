@@ -4,7 +4,9 @@ description: >-
   Drive real web pages as a lightweight automation tool through runvm's MCP
   server (h5_open + webbrain + h5_* tools). Use when a task needs the agent to
   open a page, read it as an accessibility tree, and click/type/scroll/check by
-  stable ref_ids — replacing manual clicking without a browser extension.
+  ref_ids from the latest page read — valid only against that snapshot, so
+  re-read after navigation or re-injection — replacing manual clicking without
+  a browser extension.
   Trigger words: 浏览器自动化, 页面操作, webbrain, 多步网页任务, fill this form,
   click that button, 打开页面并, automate this page.
 ---
