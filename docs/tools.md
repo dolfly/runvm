@@ -116,7 +116,7 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 | action | 作用 | 关键参数 |
 |---|---|---|
 | `page` | 页面信息：标题、描述、表单、链接 | — |
-| `tree` | 扁平可访问性树，节点带稳定 `ref_id` | `filter`（all/visible/interactive）、`max_depth`、`max_chars`、`ref_id` |
+| `tree` | 扁平可访问性树，节点带 `ref_id` | `filter`（all/visible/interactive）、`max_depth`、`max_chars`、`ref_id` |
 | `interactive` | 可交互元素清单（role/name/ref） | — |
 | `snapshot` | `page` + 紧凑 `tree` 一次调用，模型首看常用 | `max_chars` |
 | `click` | 点击：优先 `ref_id`（`click_ax`），或 `text`/`selector`/`x`+`y` | `ref_id`、`text`、`text_match`、`selector`、`x`、`y` |
@@ -125,9 +125,11 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 | `scroll` | 滚动：`ref_id` 定位或视口 `x`/`y` | `ref_id`、`x`、`y` |
 | `check` | 勾选/取消复选框 | `ref_id`、`checked` |
 
-`ref_id` 来自 `tree` / `interactive` / `snapshot`，在元素存活期间稳定（WeakRef 注册表），是
-点击/输入/滚动/勾选的首选寻址方式。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次
-调用前自动重新注入（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）。
+`ref_id` 来自最近一次 `tree` / `interactive` / `snapshot` 读取，**只在最近一次读取的页面快照下有效**
+（在元素存活期间由 WeakRef 注册表维持稳定）。它是点击/输入/滚动/勾选的首选寻址方式，但**不是跨页句柄**：
+页面导航、`EnsureWebbrain` 重新注入、或元素被替换/销毁后，旧 `ref_id` 即失效，**导航/重新注入后必须重读**
+才能拿到新的 id。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次调用前自动重新注入
+（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）——重新注入不等于旧 `ref_id` 继续有效。
 
 ## 资源
 
