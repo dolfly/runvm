@@ -22,10 +22,13 @@ layout: page
 | 会话回收（死会话出栈 + 空闲回收 + 批量释放 + 状态可见） | ✅ | ✅ | ✅ |
 | 运行态台账（`sessions.json` 落盘 + 重启后 `restored`/`stale` 区分 + 损坏/版本不覆盖） | ✅ | ✅ | ✅ |
 | 浏览器 profile 持久化（cookie/localStorage 落盘，重启后同 id 恢复） | ✅ 实测 | ✅ 代码路径，未真机验证 | ⚠️ 只能改 `HOME`，未验证 |
+| webbrain 批量动作（batch：同屏多步一次页内 eval，stop_on_error + snapshot_at_end + delay 步） | ✅ 实测 | ✅ 代码路径，未真机验证 | ✅ 代码路径，未真机验证 |
 
 ## 还没做
 
 **运行态持久化的剩余缺口**。台账与 profile 已落地（见上）；剩下的是平台与语义边界：macOS 只能改 `HOME`（WKWebView 无目录 API，未验证），Windows 的 profile 未真机验证；台账不保存 android/ios 模拟器状态（只留记录）；profile 目录没有 GC，删数据目录是唯一的回收方式。
+
+**webbrain batch 只覆盖同屏多步**。`batch` 把同一屏内的多步动作压成一次页内 eval，但跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树；批内 `delay` 上限 10 秒，更长的等待用 `h5_wait_for`。这既是设计边界，也是与本卡同时落地的 [DO-363 ref 契约](docs/tools.md) 的同一套口径。
 
 **矢量 PDF 的另外两个平台**。macOS 已经打通：`WKWebView.createPDFWithConfiguration:` 由 `dolfly/glaze` v0.4.0 的 `PrintPDF()` 承载，`dolfly/webframe-fork` v0.3.0 透出 `Frame.PrintPDF()`，`h5_pdf` 先打印、打印不了才回落到栅格，结果里的 `vector` 字段说明是哪一种。剩下 Windows 的 `ICoreWebView2_16.PrintToPdfAsync`（COM，走 purego）和 Linux 的 `webkit_print_operation`（GTK 打印设置指向文件）。
 

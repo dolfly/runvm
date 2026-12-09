@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>webbrain batch</title>
+<div id="app">
+  <input id="field" placeholder="type here">
+  <button id="focus-btn">focus</button>
+  <button id="mark">mark</button>
+  <div id="out"></div>
+</div>
+<script>
+  const field = document.getElementById("field");
+  const out = document.getElementById("out");
+  window.__wbMarks = [];
+  document.getElementById("focus-btn").onclick = () => {
+    field.focus();
+    out.dataset.focused = "1";
+  };
+  document.getElementById("mark").onclick = () => {
+    out.dataset.marked = "1";
+    window.__wbMarks.push(performance.now());
+  };
+  field.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      out.dataset.entered = field.value;
+      out.textContent = "entered:" + field.value;
+    }
+  });
+</script>

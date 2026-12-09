@@ -124,10 +124,15 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 | `press` | 按键：Escape/Tab/Enter/方向键/分号 | `key`、`repeat` |
 | `scroll` | 滚动：`ref_id` 定位或视口 `x`/`y` | `ref_id`、`x`、`y` |
 | `check` | 勾选/取消复选框 | `ref_id`、`checked` |
+| `batch` | 同屏多步一次页内 eval 跑完（1–20 步），每步字段与单动作一致 | `steps`、`stop_on_error`（默认 true）、`snapshot_at_end`（默认 false） |
+
+`batch` 的每步是一个与单动作同构的对象（`action` + `ref_id`/`text`/`clear`/`key`/`repeat`/`checked`/`x`/`y`/`selector`/`text_match`/`timeout_ms`）；`action` 取值同单动作（`page`/`tree`/`interactive`/`snapshot`/`click`/`type`/`press`/`scroll`/`check`），另加一个批内专用步 `{"action":"delay","milliseconds":N}`（N 上限 10000，页内 `setTimeout` 等待，不是 webbrain 的动作）。整批在**一次 `s.Eval`** 里顺序 `await`，结果一次返回：`{"steps":[{index,action,ok,result|error}], "stopped_at":N, "snapshot":…}`；单步失败写进 `ok=false`+`error`，不返 JSON-RPC error。空 steps / 嵌套 batch / 超 20 步 / delay 超限 / 未知 action 在进页前就报错，不产生 eval。
 
 `ref_id` 来自 `tree` / `interactive` / `snapshot`，在元素存活期间稳定（WeakRef 注册表），是
 点击/输入/滚动/勾选的首选寻址方式。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次
 调用前自动重新注入（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）。
+
+**batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。
 
 ## 资源
 
