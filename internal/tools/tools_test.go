@@ -12,6 +12,92 @@ import (
 	"github.com/dolfly/runvm/internal/ios"
 )
 
+func TestScreenshotMapping(t *testing.T) {
+	cases := []struct {
+		name                   string
+		imgW, imgH, cssW, cssH int
+		dpr                    float64
+		cropX, cropY           int
+		want                   []string
+		notWant                []string
+	}{
+		{
+			name: "pixels equal viewport css",
+			imgW: 1280, imgH: 800, cssW: 1280, cssH: 800, dpr: 1,
+			want:    []string{"坐标一致", "1280x800 像素", "视口 1280x800 CSS"},
+			notWant: []string{"x_视口 =", "/"},
+		},
+		{
+			name: "dpr 2",
+			imgW: 2560, imgH: 1600, cssW: 1280, cssH: 800, dpr: 2,
+			want: []string{
+				"x_视口 = x_像素 / 2",
+				"y_视口 = y_像素 / 2",
+				"（DPR 2）",
+			},
+			notWant: []string{"坐标一致", "+ 0"},
+		},
+		{
+			name: "crop offset is summed before scaling",
+			imgW: 100, imgH: 50, cssW: 50, cssH: 25, dpr: 2, cropX: 10, cropY: 20,
+			want: []string{
+				"x_视口 = (x_像素 + 10) / 2",
+				"y_视口 = (y_像素 + 20) / 2",
+			},
+			notWant: []string{"坐标一致"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := screenshotMapping(tc.imgW, tc.imgH, tc.cssW, tc.cssH, tc.dpr, tc.cropX, tc.cropY)
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Errorf("screenshotMapping(%q) missing %q; got %q", tc.name, want, got)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(got, notWant) {
+					t.Errorf("screenshotMapping(%q) must not contain %q; got %q", tc.name, notWant, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPNGSize(t *testing.T) {
+	// A minimal PNG: 8-byte signature + IHDR (length 13, "IHDR", 2x1, 8-bit RGBA).
+	png := []byte{
+		0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n',
+		0, 0, 0, 13, 'I', 'H', 'D', 'R',
+		0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0,
+	}
+	w, h, err := pngSize(png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w != 2 || h != 1 {
+		t.Errorf("pngSize = %dx%d, want 2x1", w, h)
+	}
+
+	if _, _, err := pngSize([]byte("not a png")); err == nil {
+		t.Error("pngSize must reject a non-PNG payload")
+	}
+}
+
+func TestWebbrainStatesViewportCoordinates(t *testing.T) {
+	srv, _ := New("test", Limits{})
+	for _, tool := range srv.Tools() {
+		if tool.Name != "webbrain" {
+			continue
+		}
+		if !strings.Contains(tool.Description, "`x/y` 为视口坐标") {
+			t.Errorf("webbrain description must state x/y are viewport coordinates; got %q", tool.Description)
+		}
+		return
+	}
+	t.Error("webbrain tool is not registered")
+}
+
 func TestUnwrapJSONString(t *testing.T) {
 	// webframe formats a returned string as JSON, so the poll envelope arrives
 	// quoted and escaped; the unwrapper has to undo exactly that.
