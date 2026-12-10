@@ -105,6 +105,8 @@ layout: page
 
 `h5_eval` 返回的是格式化文本：字符串带引号，对象是 JSON。要结构化数据就在 JS 里 `JSON.stringify`。
 
+`h5_screenshot` 返回的图片 caption 会写清坐标口径：截图像素尺寸、页面视口（CSS）尺寸；两者一致时明说「坐标一致」（不给假换算），不一致时给一句可直接照做的换算（`x_视口 = x_像素 / DPR`，有裁剪偏移时先加偏移再除）。目前不提供 `scale`/`clip` 参数。
+
 ### webbrain 工具（WebBrain 页面控制能力）
 
 `h5_open` 传 `"webbrain": true` 时，会在页面加载后自动注入 WebBrain 浏览器扩展的两份内容脚本
@@ -129,7 +131,7 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 `batch` 的每步是一个与单动作同构的对象（`action` + `ref_id`/`text`/`clear`/`key`/`repeat`/`checked`/`x`/`y`/`selector`/`text_match`/`timeout_ms`）；`action` 取值同单动作（`page`/`tree`/`interactive`/`snapshot`/`click`/`type`/`press`/`scroll`/`check`），另加一个批内专用步 `{"action":"delay","milliseconds":N}`（N 上限 10000，页内 `setTimeout` 等待，不是 webbrain 的动作）。整批在**一次 `s.Eval`** 里顺序 `await`，结果一次返回：`{"steps":[{index,action,ok,result|error}], "stopped_at":N, "snapshot":…}`；单步失败写进 `ok=false`+`error`，不返 JSON-RPC error。空 steps / 嵌套 batch / 超 20 步 / delay 超限 / 未知 action 在进页前就报错，不产生 eval。
 
 `ref_id` 来自 `tree` / `interactive` / `snapshot`，在元素存活期间稳定（WeakRef 注册表），是
-点击/输入/滚动/勾选的首选寻址方式。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次
+点击/输入/滚动/勾选的首选寻址方式。`click`/`scroll` 的 `x`/`y` 为视口坐标（CSS 像素），不是截图像素；截图坐标换算见 `h5_screenshot` 的 caption。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次
 调用前自动重新注入（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）。
 
 **batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。

@@ -30,6 +30,8 @@ layout: page
 
 **webbrain batch 只覆盖同屏多步**。`batch` 把同一屏内的多步动作压成一次页内 eval，但跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树；批内 `delay` 上限 10 秒，更长的等待用 `h5_wait_for`。这既是设计边界，也是与本卡同时落地的 [DO-363 ref 契约](docs/tools.md) 的同一套口径。
 
+**截图缩放/裁剪**。`h5_screenshot` 目前按页面实际尺寸截图（截图像素 = 视口 CSS × DPR），不提供 `scale`/`clip` 参数；caption 写清截图像素与视口坐标的换算口径，但缩放/裁剪本身是另一件事，还没做。
+
 **矢量 PDF 的另外两个平台**。macOS 已经打通：`WKWebView.createPDFWithConfiguration:` 由 `dolfly/glaze` v0.4.0 的 `PrintPDF()` 承载，`dolfly/webframe-fork` v0.3.0 透出 `Frame.PrintPDF()`，`h5_pdf` 先打印、打印不了才回落到栅格，结果里的 `vector` 字段说明是哪一种。剩下 Windows 的 `ICoreWebView2_16.PrintToPdfAsync`（COM，走 purego）和 Linux 的 `webkit_print_operation`（GTK 打印设置指向文件）。
 
 **linux-musl / Alpine**。purego 在无 cgo 时只支持 glibc，Alpine 需要 `CGO_ENABLED=1` + `zig cc` 的独立工具链，所以发布矩阵只有 glibc linux / darwin / windows。

@@ -8,6 +8,7 @@ package tools
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -357,7 +358,9 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 	srv.Add(mcp.Tool{
 		Name: "h5_screenshot",
 		Description: "Capture the page as a PNG and return it as an image. The session must have been opened " +
-			"with visible=true on Linux, where the host draws in a private Xvfb it started itself.",
+			"with visible=true on Linux, where the host draws in a private Xvfb it started itself. " +
+			"The image caption states the screenshot's pixel size, the page viewport (CSS) size, and the " +
+			"pixel-to-viewport conversion to apply when clicking coordinates.",
 		InputSchema: object(map[string]any{
 			"session": str("Session id from h5_open (opened with visible: true)"),
 			"path":    str("Optional file path to also write the PNG to"),
@@ -398,6 +401,8 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"batch (run up to 20 steps — click/type/press/scroll/check/snapshot, or delay — in one page-side " +
 			"round trip, with stop_on_error and an optional snapshot_at_end). " +
 			"Prefer ref_id from tree/interactive for precision; coordinates and text matching are fallbacks. " +
+			"x/y are viewport (CSS) coordinates, not screenshot pixels（`x/y` 为视口坐标，不是截图像素）— " +
+			"see h5_screenshot's caption for the pixel-to-viewport conversion. " +
 			"batch is only for several steps on the same screen: after a navigation ref_ids go stale, so " +
 			"re-read the tree and split across separate calls.",
 		InputSchema: object(map[string]any{
@@ -1864,7 +1869,7 @@ func slug(target string) string {
 	return out
 }
 
-func (s *Set) h5Screenshot(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Set) h5Screenshot(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
 		Session string `json:"session"`
 		Path    string `json:"path"`
@@ -1888,7 +1893,108 @@ func (s *Set) h5Screenshot(_ context.Context, raw json.RawMessage) (any, error) 
 		}
 		caption = fmt.Sprintf("%s — saved to %s (%d bytes)", sess.Target(), a.Path, len(png))
 	}
+	// The caption's job is to make the returned pixels self-explaining: how big
+	// they are and how they map back to the viewport coordinates webbrain uses.
+	// Neither read is a capture step, so a failure here never hides the image;
+	// it only leaves the old byte-size caption (or says the viewport was
+	// unreadable) instead of inventing a ratio.
+	if imgW, imgH, err := pngSize(png); err == nil {
+		if vm, err := s.h5Viewport(ctx, sess); err == nil {
+			caption += "；" + screenshotMapping(imgW, imgH, vm.CSSW, vm.CSSH, vm.DPR, 0, 0)
+		} else {
+			caption += "；" + fmt.Sprintf("截图 %dx%d 像素，视口尺寸读取失败，无法给出坐标换算", imgW, imgH)
+		}
+	}
 	return mcp.Image{MimeType: "image/png", Data: png, Caption: caption}, nil
+}
+
+// viewportMetrics is what the page reports about its own size, read once so the
+// screenshot caption can state the pixel-to-viewport mapping.
+type viewportMetrics struct {
+	CSSW, CSSH int
+	DPR        float64
+}
+
+// h5Viewport asks the page for its viewport size and device pixel ratio. The
+// read goes through the same eval channel every other h5 tool uses, so it adds
+// no new capture path.
+func (s *Set) h5Viewport(ctx context.Context, sess *h5.Session) (viewportMetrics, error) {
+	const js = `JSON.stringify({w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio})`
+	raw, err := sess.Eval(ctx, js, 2*time.Second)
+	if err != nil {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: read viewport: %w", err)
+	}
+	var vm struct {
+		W   int     `json:"w"`
+		H   int     `json:"h"`
+		DPR float64 `json:"dpr"`
+	}
+	if err := json.Unmarshal([]byte(unwrapJSONString(raw)), &vm); err != nil {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: unreadable viewport %q", raw)
+	}
+	if vm.W <= 0 || vm.H <= 0 {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: page reported zero viewport %dx%d", vm.W, vm.H)
+	}
+	return viewportMetrics{CSSW: vm.W, CSSH: vm.H, DPR: vm.DPR}, nil
+}
+
+// pngSize reads the width and height straight from the PNG IHDR chunk, without
+// decoding any pixels.
+func pngSize(png []byte) (w, h int, err error) {
+	const sig = "\x89PNG\r\n\x1a\n"
+	// signature(8) + length(4) + "IHDR"(4) + width(4) + height(4)
+	if len(png) < 24 || string(png[:8]) != sig {
+		return 0, 0, fmt.Errorf("h5_screenshot: not a PNG (or too short for an IHDR)")
+	}
+	w = int(binary.BigEndian.Uint32(png[16:20]))
+	h = int(binary.BigEndian.Uint32(png[20:24]))
+	if w <= 0 || h <= 0 {
+		return 0, 0, fmt.Errorf("h5_screenshot: PNG reports invalid size %dx%d", w, h)
+	}
+	return w, h, nil
+}
+
+// screenshotMapping states, in one actionable sentence, how a screenshot's
+// pixel coordinates map back to page viewport (CSS) coordinates — the space
+// webbrain's x/y use. imgW/imgH is the PNG's pixel size; cssW/cssH is the page
+// viewport size; dpr is window.devicePixelRatio; cropX/cropY is a capture
+// offset added to a pixel coordinate before scaling (0 when the whole viewport
+// is captured).
+//
+// When the two grids are the same it says so and gives no formula, because a
+// "/1" would read as a conversion that still needs applying. When they differ
+// it gives the one piece of arithmetic the model needs:
+// x_视口 = (x_像素 + crop) / dpr.
+func screenshotMapping(imgW, imgH, cssW, cssH int, dpr float64, cropX, cropY int) string {
+	if imgW <= 0 || imgH <= 0 || cssW <= 0 || cssH <= 0 {
+		return "截图或视口尺寸缺失，无法给出坐标换算"
+	}
+	scale := dpr
+	if scale <= 0 || scale != scale { // NaN or zero: fall back to the measured ratio
+		scale = float64(imgW) / float64(cssW)
+	}
+
+	if imgW == cssW && imgH == cssH && cropX == 0 && cropY == 0 && scale == 1 {
+		return fmt.Sprintf("截图 %dx%d 像素，视口 %dx%d CSS；坐标一致：截图像素即视口坐标，直接使用",
+			imgW, imgH, cssW, cssH)
+	}
+
+	scaleStr := strconv.FormatFloat(scale, 'f', -1, 64)
+	note := ""
+	if dpr > 0 && dpr == dpr {
+		note = "（DPR " + strconv.FormatFloat(dpr, 'f', -1, 64) + "）"
+	}
+	return fmt.Sprintf("截图 %dx%d 像素，视口 %dx%d CSS%s；点页面元素请用视口坐标，换算：%s，%s",
+		imgW, imgH, cssW, cssH, note, coordExpr("x", cropX, scaleStr), coordExpr("y", cropY, scaleStr))
+}
+
+// coordExpr renders one axis of the pixel-to-viewport conversion, keeping the
+// clean no-crop case free of a spurious "+ 0".
+func coordExpr(axis string, offset int, scale string) string {
+	if offset == 0 {
+		return fmt.Sprintf("%s_视口 = %s_像素 / %s", axis, axis, scale)
+	}
+	return fmt.Sprintf("%s_视口 = (%s_像素 + %d) / %s", axis, axis, offset, scale)
 }
 
 func (s *Set) h5Close(_ context.Context, raw json.RawMessage) (any, error) {
