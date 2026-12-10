@@ -32,7 +32,7 @@ at `assets/h5/webbrain/`).
 | `h5_close` | close the session |
 
 `webbrain` actions: `page` (title/desc/forms/links), `tree` (accessibility
-tree, flat text with stable `ref_id`s), `interactive` (control list:
+tree, flat text with `ref_id`s valid only against the latest snapshot), `interactive` (control list:
 role/name/ref), `snapshot` (page + compact tree, first look), `click`
 (ref_id/text/selector/coords), `type` (ref_id/text/clear), `press`
 (Escape/Tab/Enter/arrows), `scroll` (ref_id or x/y), `check` (ref_id/checked).
