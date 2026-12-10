@@ -108,3 +108,65 @@ func TestDecodeWebbrainPayload(t *testing.T) {
 		})
 	}
 }
+
+// TestRefFailureSurvivesDecode pins the contract behind webbrain's readable
+// failures. content.js returns a failure object (not a thrown error) when a
+// ref_id no longer resolves, and WebbrainAct passes that object through
+// decodeWebbrainPayload verbatim to the caller. This test proves the failure
+// carries the ref value and the reason — it is not swallowed into an empty
+// result — so the model can read "which ref, why" and re-read the tree instead
+// of guessing. It runs without a browser: it exercises the one Go boundary
+// where that detail could be dropped.
+func TestRefFailureSurvivesDecode(t *testing.T) {
+	cases := []struct {
+		name       string
+		payload    string
+		wantRef    string
+		wantReason string
+		wantFlag   string // extra field that must survive, "" when none
+	}{
+		{
+			name:       "navigation invalidates a ref",
+			payload:    `{"success":false,"error":"ref_id ref_7 belongs to a previous page or route. Re-read the accessibility tree and choose a fresh ref_id before clicking.","staleRef":true,"documentChanged":true,"routeChanged":false,"documentToken":"tok-123","refScopeUrl":"https://example.com/new","dispatched":false,"noDispatch":true,"fallbackAttempted":false}`,
+			wantRef:    "ref_7",
+			wantReason: "previous page or route",
+			wantFlag:   "staleRef",
+		},
+		{
+			name:       "ref removed with the element",
+			payload:    `{"success":false,"error":"ref_id ref_9 not found. The element may have been removed or the page replaced. Re-read the accessibility tree to get fresh ids — do NOT guess ref numbers or invent placeholders.","suggestions":[{"ref":"ref_8","role":"link","name":"Home"}],"dispatched":false,"noDispatch":true,"fallbackAttempted":false}`,
+			wantRef:    "ref_9",
+			wantReason: "not found",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeWebbrainPayload(tc.payload)
+			if err != nil {
+				t.Fatalf("decodeWebbrainPayload(%s) error: %v", tc.name, err)
+			}
+			m, ok := got.(map[string]any)
+			if !ok {
+				t.Fatalf("failure payload decoded to %T, want an object", got)
+			}
+			if len(m) == 0 {
+				t.Fatal("failure payload decoded to an empty object — the error would be swallowed")
+			}
+			if success, ok := m["success"].(bool); !ok || success {
+				t.Errorf("success = %v (%T), want false", m["success"], m["success"])
+			}
+			msg, _ := m["error"].(string)
+			if !strings.Contains(msg, tc.wantRef) {
+				t.Errorf("error text should carry the ref value %q, got %q", tc.wantRef, msg)
+			}
+			if !strings.Contains(msg, tc.wantReason) {
+				t.Errorf("error text should carry the reason %q, got %q", tc.wantReason, msg)
+			}
+			if tc.wantFlag != "" {
+				if v, ok := m[tc.wantFlag].(bool); !ok || !v {
+					t.Errorf("%s = %v (%T), want true", tc.wantFlag, m[tc.wantFlag], m[tc.wantFlag])
+				}
+			}
+		})
+	}
+}

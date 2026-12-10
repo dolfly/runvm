@@ -394,13 +394,14 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Description: "Drive a page with WebBrain's own page-control scripts (accessibility tree + DOM actions), " +
 			"loaded from assets/h5/webbrain when the session was opened with \"webbrain\": true. " +
 			"This is the same perception/action stack the WebBrain browser-extension agent uses: " +
-			"the page is read as a flat accessibility tree with stable ref_id references, and actions " +
-			"target those ref_ids (or viewport coordinates / visible text). Actions: " +
+			"the page is read as a flat accessibility tree whose ref_ids are valid only against the " +
+			"page snapshot that produced them — the most recent tree/interactive/snapshot read — and " +
+			"you must re-read after navigation or re-injection. Actions: " +
 			"page (title/url/meta), tree (accessibility tree text), interactive (clickable/typeable elements), " +
 			"snapshot (page + compact tree in one call), click, type, press, scroll, check, and " +
 			"batch (run up to 20 steps — click/type/press/scroll/check/snapshot, or delay — in one page-side " +
 			"round trip, with stop_on_error and an optional snapshot_at_end). " +
-			"Prefer ref_id from tree/interactive for precision; coordinates and text matching are fallbacks. " +
+			"Prefer ref_id from the most recent read for precision; coordinates and text matching are fallbacks. " +
 			"x/y are viewport (CSS) coordinates, not screenshot pixels（`x/y` 为视口坐标，不是截图像素）— " +
 			"see h5_screenshot's caption for the pixel-to-viewport conversion. " +
 			"batch is only for several steps on the same screen: after a navigation ref_ids go stale, so " +
@@ -408,7 +409,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		InputSchema: object(map[string]any{
 			"session":    str("Session id from h5_open (opened with webbrain: true)"),
 			"action":     str("page | tree | interactive | snapshot | click | type | press | scroll | check | batch"),
-			"ref_id":     str("Stable ref_id from a tree/interactive/snapshot read; for click/type/scroll/check"),
+			"ref_id":     str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot; re-read after navigation or re-injection (click/type/scroll/check)"),
 			"text":       str("Text to type (type) or to click by visible text (click with text_match)"),
 			"clear":      boolean("Clear the field before typing (type)"),
 			"filter":     str("Tree filter: all | visible | interactive (tree, default all)"),
@@ -426,7 +427,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 				"For action \"batch\": 1-20 ordered steps, run in one page-side round trip. Each step carries the same optional fields as a single action (ref_id/text/clear/filter/max_depth/max_chars/x/y/selector/text_match/key/repeat/checked/timeout_ms) plus its own \"action\"; a delay step is {\"action\":\"delay\",\"milliseconds\":N}.",
 				object(map[string]any{
 					"action":       str("page|tree|interactive|snapshot|click|type|press|scroll|check|delay"),
-					"ref_id":       str("Stable ref_id from a tree/interactive/snapshot read; for click/type/scroll/check"),
+					"ref_id":       str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot; re-read after navigation or re-injection (click/type/scroll/check)"),
 					"text":         str("Text to type (type) or to click by visible text (click with text_match)"),
 					"clear":        boolean("Clear the field before typing (type)"),
 					"filter":       str("Tree filter: all | visible | interactive (tree, default all)"),
@@ -670,17 +671,19 @@ Report: engine, export count, the call you made, the value, and anything that lo
 Task: %s
 
 %s2. Perceive: webbrain snapshot (or tree with filter "interactive") to learn the page's
-   structure and get stable ref_ids. If the page is still loading, h5_wait_for a selector
-   first. Re-read when the page changes.
+   structure and get ref_ids. Each ref_id is valid only against the snapshot that
+   produced it. If the page is still loading, h5_wait_for a selector first.
 3. Plan in your head: list the concrete actions needed, in order, each addressed by a
    ref_id from the last read (fall back to text/coordinates only when no ref_id fits).
 4. Act: webbrain click / type / press / scroll / check. For several steps on the same screen
    (filling a form, consecutive clicks/typing) use action "batch" with its steps so they run in
    one page-side round trip — include a delay step when the page needs a beat between actions.
-   After an action that changes the page, re-snapshot or re-read the tree before the next action;
-   after a navigation ref_ids go stale, so split the work across separate calls and re-read.
+   After an action that changes the page — and always after navigation or re-injection —
+   re-snapshot or re-read the tree before the next action; old ref_ids are invalid, so do not
+   reuse them.
 5. Verify: check the outcome (page info, a fresh tree read, or h5_eval) before declaring
-   success. If a ref_id is stale or missing, re-read the tree and retry with a fresh id.
+   success. A failed or missing ref_id means the page changed under you: re-read the tree
+   and retry with a fresh id — never guess a ref number.
 6. Loop steps 3-5 up to %s times, then report.
 7. Close: h5_close the session when done.
 
@@ -2149,7 +2152,7 @@ func webbrainOps(a webbrainAction) ([]webbrainOp, error) {
 // webbrainTool drives a page through WebBrain's content scripts. One tool,
 // many actions: perception (page/tree/interactive/snapshot), control
 // (click/type/press/scroll/check), and batch (several steps in one page-side
-// round trip) over stable ref_ids from the tree.
+// round trip) over ref_ids from the tree.
 func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a webbrainAction
 	if err := decode(raw, &a); err != nil {

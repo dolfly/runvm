@@ -8,7 +8,7 @@ runvm's H5 backend the same page-perception and page-control capabilities:
 | file | source (`src/chrome/src/content/`) | purpose |
 |---|---|---|
 | `shim.js` | runvm-authored (MIT) | stubs `chrome.runtime`, captures the `onMessage` handlers the scripts register, and exposes `window.__webbrainRun(action, params)` |
-| `accessibility-tree.js` | `accessibility-tree.js` | flat indented accessibility tree with stable `ref_id`s (`__generateAccessibilityTree`, `__wb_ax_lookup`, ...) |
+| `accessibility-tree.js` | `accessibility-tree.js` | flat indented accessibility tree with `ref_id`s valid only against the snapshot that produced them (`__generateAccessibilityTree`, `__wb_ax_lookup`, ...) |
 | `content.js` | `content.js` | page reading + DOM actions: click/click_ax, type, press_keys, scroll, set_checked, get_page_info, get_interactive_elements, wait_for_stable, extract_data, ... |
 
 ## License

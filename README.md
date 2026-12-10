@@ -295,6 +295,7 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD=$(openssl rand -hex 16) ./bin/ru
 ## 限制,以及它**不是**什么
 
 - **不是安全沙箱**。加载的 `.so` 在你的进程里被模拟执行,页面在真实 WebKit 里运行。只跑你信任的代码。
+- **`webbrain` 的 `ref_id` 是页面快照的坐标，不是跨页句柄**：它只在最近一次 `tree`/`interactive`/`snapshot` 读取的那次页面快照下有效，页面导航、`EnsureWebbrain` 重新注入或元素被替换/销毁后即失效，必须重读。
 - **webbrain 的 `batch` 只适用于同一屏多步**。它把一次页面内的多步动作（填表、连点、连续输入）压成一次 `eval` 往返，但不替你跨页导航：整页跳转后 `ref_id` 失效，必须分次调用、每次重新读树。批内 `delay` 也只是页内 `setTimeout`，上限 10 秒；更长的等待用 `h5_wait_for`。
 - **一个页面一个进程**,`h5_open` 的成本约 0.5–1.5 秒;批量测试请复用会话。不同页面之间并行,同一个页面内的 `h5_eval` 串行(保证语句顺序)。
 - **回收是尽力而为的**:空闲回收按 `last_used` 计时,页面宿主进程退出会即时出栈;会话身份与登录态默认不落盘(要持久化就显式传 `profile`,见 [运行与运维](docs/operations.md))。

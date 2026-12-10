@@ -4,7 +4,9 @@ description: >-
   Drive real web pages as a lightweight automation tool through runvm's MCP
   server (h5_open + webbrain + h5_* tools). Use when a task needs the agent to
   open a page, read it as an accessibility tree, and click/type/scroll/check by
-  stable ref_ids — replacing manual clicking without a browser extension.
+  ref_ids from the latest page read — valid only against that snapshot, so
+  re-read after navigation or re-injection — replacing manual clicking without
+  a browser extension.
   Trigger words: 浏览器自动化, 页面操作, webbrain, 多步网页任务, fill this form,
   click that button, 打开页面并, automate this page.
 ---
@@ -30,7 +32,7 @@ at `assets/h5/webbrain/`).
 | `h5_close` | close the session |
 
 `webbrain` actions: `page` (title/desc/forms/links), `tree` (accessibility
-tree, flat text with stable `ref_id`s), `interactive` (control list:
+tree, flat text with `ref_id`s valid only against the latest snapshot), `interactive` (control list:
 role/name/ref), `snapshot` (page + compact tree, first look), `click`
 (ref_id/text/selector/coords), `type` (ref_id/text/clear), `press`
 (Escape/Tab/Enter/arrows), `scroll` (ref_id or x/y), `check` (ref_id/checked).
@@ -43,12 +45,16 @@ role/name/ref), `snapshot` (page + compact tree, first look), `click`
 2. **Perceive**: `webbrain snapshot` (or `tree` with `filter:"interactive"`).
    Use small `max_chars` reads; re-read when the page changes.
 3. **Plan**: enumerate concrete steps, each addressed by a `ref_id` from the
-   latest read. Never reuse a `ref_id` across a navigation or a big DOM change.
+   latest read. A `ref_id` is valid only against the snapshot that produced it;
+   after navigation or re-injection you must re-read — never reuse a `ref_id`
+   from before a navigation or a big DOM change.
 4. **Act** one step at a time: `click`/`type`/`press`/`scroll`/`check`. After an
-   action that changes the page, re-read before the next action.
+   action that changes the page — and always after navigation or re-injection —
+   re-read before the next action; old ref_ids are invalid.
 5. **Verify**: confirm the outcome with a fresh read (`webbrain page` / `tree`
-   / `h5_eval`) before declaring success. If a `ref_id` is stale or missing,
-   re-read the tree and retry with the new id.
+   / `h5_eval`) before declaring success. A failed or missing `ref_id` means the
+   page changed under you: re-read the tree and retry with the fresh id — never
+   guess a ref number.
 6. **Report**: action + ref_id + result per step, what was verified, and whether
    the task is complete. Attach a screenshot when evidence matters.
 7. **Close**: `h5_close` when done.
@@ -59,8 +65,9 @@ role/name/ref), `snapshot` (page + compact tree, first look), `click`
   when no ref fits.
 - Read small, often: cap `max_chars` (~2000–4000) so each step stays light.
 - After navigation (full page load) the injected globals are gone; the
-  `webbrain` tool re-injects automatically, but the tree must be re-read — old
-  ref_ids are invalid.
+  `webbrain` tool re-injects automatically, but the tree must be re-read —
+  navigation or re-injection always invalidates old ref_ids, so re-read
+  unconditionally rather than guessing whether the page changed.
 - `press` supports only Escape, Tab, Enter, the four arrows and `;`.
 - The MCP prompt `webbrain-automate` renders this same plan as an instantiable
   workflow — prefer `prompts/get webbrain-automate {task, url}` when the client

@@ -118,7 +118,7 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 | action | 作用 | 关键参数 |
 |---|---|---|
 | `page` | 页面信息：标题、描述、表单、链接 | — |
-| `tree` | 扁平可访问性树，节点带稳定 `ref_id` | `filter`（all/visible/interactive）、`max_depth`、`max_chars`、`ref_id` |
+| `tree` | 扁平可访问性树，节点带 `ref_id` | `filter`（all/visible/interactive）、`max_depth`、`max_chars`、`ref_id` |
 | `interactive` | 可交互元素清单（role/name/ref） | — |
 | `snapshot` | `page` + 紧凑 `tree` 一次调用，模型首看常用 | `max_chars` |
 | `click` | 点击：优先 `ref_id`（`click_ax`），或 `text`/`selector`/`x`+`y` | `ref_id`、`text`、`text_match`、`selector`、`x`、`y` |
@@ -130,9 +130,12 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 
 `batch` 的每步是一个与单动作同构的对象（`action` + `ref_id`/`text`/`clear`/`key`/`repeat`/`checked`/`x`/`y`/`selector`/`text_match`/`timeout_ms`）；`action` 取值同单动作（`page`/`tree`/`interactive`/`snapshot`/`click`/`type`/`press`/`scroll`/`check`），另加一个批内专用步 `{"action":"delay","milliseconds":N}`（N 上限 10000，页内 `setTimeout` 等待，不是 webbrain 的动作）。整批在**一次 `s.Eval`** 里顺序 `await`，结果一次返回：`{"steps":[{index,action,ok,result|error}], "stopped_at":N, "snapshot":…}`；单步失败写进 `ok=false`+`error`，不返 JSON-RPC error。空 steps / 嵌套 batch / 超 20 步 / delay 超限 / 未知 action 在进页前就报错，不产生 eval。
 
-`ref_id` 来自 `tree` / `interactive` / `snapshot`，在元素存活期间稳定（WeakRef 注册表），是
-点击/输入/滚动/勾选的首选寻址方式。`click`/`scroll` 的 `x`/`y` 为视口坐标（CSS 像素），不是截图像素；截图坐标换算见 `h5_screenshot` 的 caption。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次
-调用前自动重新注入（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）。
+`ref_id` 来自最近一次 `tree` / `interactive` / `snapshot` 读取，**只在最近一次读取的页面快照下有效**
+（在元素存活期间由 WeakRef 注册表维持稳定）。它是点击/输入/滚动/勾选的首选寻址方式，但**不是跨页句柄**：
+页面导航、`EnsureWebbrain` 重新注入、或元素被替换/销毁后，旧 `ref_id` 即失效，**导航/重新注入后必须重读**
+才能拿到新的 id。`click`/`scroll` 的 `x`/`y` 为视口坐标（CSS 像素），不是截图像素；截图坐标换算见
+`h5_screenshot` 的 caption。页面整页导航后注入的全局会被清掉，`webbrain` 工具会在下一次调用前自动重新注入
+（`EnsureWebbrain` 先探测 `__webbrainReady`，缺失才重注入）——重新注入不等于旧 `ref_id` 继续有效。
 
 **batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。
 
