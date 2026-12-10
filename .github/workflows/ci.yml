@@ -197,6 +197,17 @@ jobs:
           HOME: /tmp
         run: python3 scripts/e2e.py /tmp/golem/examples/native/native.so
 
+      - name: webbrain batch e2e (DO-361)
+        # The WebBrain content scripts ship in this repo, not the golem
+        # sysroot, so this run points RUNVM_ASSETS at the repo's own assets
+        # directory — otherwise webbrainDir() looks under /tmp/golem and every
+        # webbrain call fails the injection precondition.
+        timeout-minutes: 10
+        env:
+          RUNVM_ASSETS: ${{ github.workspace }}/assets
+          HOME: /tmp
+        run: python3 scripts/e2e_webbrain.py
+
       - name: graceful-restart ledger e2e (DO-127 B-1)
         # Regression guard for the cmd/runvm shutdown wiring: unit tests cover
         # the Set mechanics, but only a real SIGTERM to the real binary catches

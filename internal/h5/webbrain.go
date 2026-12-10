@@ -138,3 +138,114 @@ func decodeWebbrainPayload(payload string) (any, error) {
 	}
 	return out, nil
 }
+
+// WebbrainMaxBatchSteps caps one batch at 20 steps: the point of batch is one
+// in-page eval, not an unbounded script that runs away for minutes.
+const WebbrainMaxBatchSteps = 20
+
+// WebbrainMaxDelayMS caps an in-page delay step. Delay is a page-side
+// setTimeout, not an action; a longer wait should use h5_wait_for instead.
+const WebbrainMaxDelayMS = 10000
+
+// WebbrainBatchStep is one compiled batch step: the model-facing action name
+// plus everything the page-side driver needs to run it in a single eval.
+type WebbrainBatchStep struct {
+	Action    string         `json:"action"`     // model-facing action (click/type/.../delay/snapshot)
+	Kind      string         `json:"kind"`       // "act" | "snapshot" | "delay"
+	Content   string         `json:"content"`    // content-script action for kind "act"
+	Params    map[string]any `json:"params"`     // act params; snapshot tree params; delay {milliseconds}
+	TimeoutMS int            `json:"timeout_ms"` // per-step cap passed to __webbrainRun
+}
+
+// WebbrainBatch runs compiled steps in one page-side eval: the batch awaits
+// each step in order (delays via setTimeout), so N actions cost one
+// cross-process Eval instead of N. stopOnError halts at the first failing step
+// and records its index in stopped_at; snapshotAtEnd appends a page + compact
+// interactive tree read in the same eval. The result is the decoded batch
+// envelope: {steps:[...], stopped_at:N, snapshot:{...}|null}. Step-level
+// failures are reported inside steps[i], never as a JSON-RPC error.
+func WebbrainBatch(ctx context.Context, s *Session, steps []WebbrainBatchStep, stopOnError, snapshotAtEnd bool, timeout time.Duration) (map[string]any, error) {
+	if err := EnsureWebbrain(ctx, s); err != nil {
+		return nil, err
+	}
+	if timeout <= 0 {
+		timeout = webbrainActionTimeout
+	}
+	stepsJSON, err := json.Marshal(steps)
+	if err != nil {
+		return nil, fmt.Errorf("webbrain: batch: marshal steps: %w", err)
+	}
+	js := webbrainBatchJS(string(stepsJSON), stopOnError, snapshotAtEnd)
+	raw, err := s.Eval(ctx, js, timeout+10*time.Second)
+	if err != nil {
+		return nil, fmt.Errorf("webbrain: batch: %w", err)
+	}
+	var payload string
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return nil, fmt.Errorf("webbrain: batch: decode response envelope: %w (raw=%s)", err, raw)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(payload), &out); err != nil {
+		return nil, fmt.Errorf("webbrain: batch: decode result: %w (raw=%s)", err, payload)
+	}
+	return out, nil
+}
+
+// webbrainBatchJS builds the single-eval batch driver. It follows the same
+// envelope as WebbrainAct: an async IIFE whose promise the host settles, with
+// JSON.stringify as the one level of quoting so the raw reply decodes the same
+// way. stepsJSON is already a marshalled JSON array, safe to embed as a JS
+// literal. "failed" mirrors the content scripts' failure shapes (success:false
+// or a bare error string) and deliberately treats bare arrays (from
+// get_interactive_elements) as success.
+func webbrainBatchJS(stepsJSON string, stopOnError, snapshotAtEnd bool) string {
+	return fmt.Sprintf(`(async()=>JSON.stringify(await (async()=>{
+  const steps = %s;
+  const stopOnError = %t;
+  const snapshotAtEnd = %t;
+  const failed = function (r) {
+    return !!(r && typeof r === 'object' && !Array.isArray(r) && (r.success === false || (typeof r.error === 'string' && r.error)));
+  };
+  const run = function (action, params, timeoutMs) {
+    return window.__webbrainRun(action, params, timeoutMs).catch(function (e) {
+      return { success: false, error: String((e && e.message) || e) };
+    });
+  };
+  const out = { steps: [], stopped_at: 0, snapshot: null };
+  let last = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const st = steps[i];
+    const idx = i + 1;
+    last = idx;
+    if (st.kind === 'delay') {
+      const ms = (st.params && st.params.milliseconds) || 0;
+      await new Promise(function (r) { setTimeout(r, ms); });
+      out.steps.push({ index: idx, action: st.action, ok: true, result: { milliseconds: ms } });
+      continue;
+    }
+    let resp;
+    if (st.kind === 'snapshot') {
+      const page = await run('get_page_info', {}, st.timeout_ms);
+      const tree = await run('get_accessibility_tree', st.params || {}, st.timeout_ms);
+      if (failed(page)) { resp = page; }
+      else if (failed(tree)) { resp = tree; }
+      else { resp = { page: page, tree: tree }; }
+    } else {
+      resp = await run(st.content, st.params || {}, st.timeout_ms);
+    }
+    if (failed(resp)) {
+      out.steps.push({ index: idx, action: st.action, ok: false, error: (resp && resp.error) || ('step ' + idx + ' failed') });
+      if (stopOnError) { out.stopped_at = idx; break; }
+    } else {
+      out.steps.push({ index: idx, action: st.action, ok: true, result: resp });
+    }
+  }
+  if (out.stopped_at === 0) { out.stopped_at = last; }
+  if (snapshotAtEnd) {
+    const page = await run('get_page_info', {}, 30000);
+    const tree = await run('get_accessibility_tree', { filter: 'interactive', maxDepth: 12 }, 30000);
+    out.snapshot = { page: page, tree: tree };
+  }
+  return out;
+})()))()`, stepsJSON, stopOnError, snapshotAtEnd)
+}

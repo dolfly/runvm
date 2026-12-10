@@ -8,6 +8,7 @@ package tools
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -357,7 +358,9 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 	srv.Add(mcp.Tool{
 		Name: "h5_screenshot",
 		Description: "Capture the page as a PNG and return it as an image. The session must have been opened " +
-			"with visible=true on Linux, where the host draws in a private Xvfb it started itself.",
+			"with visible=true on Linux, where the host draws in a private Xvfb it started itself. " +
+			"The image caption states the screenshot's pixel size, the page viewport (CSS) size, and the " +
+			"pixel-to-viewport conversion to apply when clicking coordinates.",
 		InputSchema: object(map[string]any{
 			"session": str("Session id from h5_open (opened with visible: true)"),
 			"path":    str("Optional file path to also write the PNG to"),
@@ -395,11 +398,17 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"page snapshot that produced them — the most recent tree/interactive/snapshot read — and " +
 			"you must re-read after navigation or re-injection. Actions: " +
 			"page (title/url/meta), tree (accessibility tree text), interactive (clickable/typeable elements), " +
-			"snapshot (page + compact tree in one call), click, type, press, scroll, check. " +
-			"Prefer ref_id from the most recent read for precision; coordinates and text matching are fallbacks.",
+			"snapshot (page + compact tree in one call), click, type, press, scroll, check, and " +
+			"batch (run up to 20 steps — click/type/press/scroll/check/snapshot, or delay — in one page-side " +
+			"round trip, with stop_on_error and an optional snapshot_at_end). " +
+			"Prefer ref_id from the most recent read for precision; coordinates and text matching are fallbacks. " +
+			"x/y are viewport (CSS) coordinates, not screenshot pixels（`x/y` 为视口坐标，不是截图像素）— " +
+			"see h5_screenshot's caption for the pixel-to-viewport conversion. " +
+			"batch is only for several steps on the same screen: after a navigation ref_ids go stale, so " +
+			"re-read the tree and split across separate calls.",
 		InputSchema: object(map[string]any{
 			"session":    str("Session id from h5_open (opened with webbrain: true)"),
-			"action":     str("page | tree | interactive | snapshot | click | type | press | scroll | check"),
+			"action":     str("page | tree | interactive | snapshot | click | type | press | scroll | check | batch"),
 			"ref_id":     str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot; re-read after navigation or re-injection (click/type/scroll/check)"),
 			"text":       str("Text to type (type) or to click by visible text (click with text_match)"),
 			"clear":      boolean("Clear the field before typing (type)"),
@@ -413,7 +422,29 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"key":        str("Key to press: Escape, Tab, Enter, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ; (press)"),
 			"repeat":     num("Key repeat, 1-3 (press, default 1)"),
 			"checked":    boolean("Target checked state (check)"),
-			"timeout_ms": num("Action timeout (default 60000)"),
+			"timeout_ms": num("Action/batch timeout (default 60000)"),
+			"steps": array(
+				"For action \"batch\": 1-20 ordered steps, run in one page-side round trip. Each step carries the same optional fields as a single action (ref_id/text/clear/filter/max_depth/max_chars/x/y/selector/text_match/key/repeat/checked/timeout_ms) plus its own \"action\"; a delay step is {\"action\":\"delay\",\"milliseconds\":N}.",
+				object(map[string]any{
+					"action":       str("page|tree|interactive|snapshot|click|type|press|scroll|check|delay"),
+					"ref_id":       str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot; re-read after navigation or re-injection (click/type/scroll/check)"),
+					"text":         str("Text to type (type) or to click by visible text (click with text_match)"),
+					"clear":        boolean("Clear the field before typing (type)"),
+					"filter":       str("Tree filter: all | visible | interactive (tree, default all)"),
+					"max_depth":    num("Tree depth cap (tree, default 15)"),
+					"max_chars":    num("Tree output cap in chars (tree/snapshot, default 30000)"),
+					"x":            num("Viewport x (click/scroll)"),
+					"y":            num("Viewport y (click/scroll)"),
+					"selector":     str("CSS selector to click (click; no :contains()/:has-text())"),
+					"text_match":   str("exact | contains — how text matches a click target (click, default exact)"),
+					"key":          str("Key to press: Escape, Tab, Enter, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ; (press)"),
+					"repeat":       num("Key repeat, 1-3 (press, default 1)"),
+					"checked":      boolean("Target checked state (check)"),
+					"timeout_ms":   num("Step timeout (default 60000)"),
+					"milliseconds": num("delay step: in-page wait, 1-10000"),
+				}, "action")),
+			"stop_on_error":   boolean("For batch: stop at the first failing step and report it (default true)"),
+			"snapshot_at_end": boolean("For batch: append a snapshot (page + compact tree) after the steps (default false)"),
 		}, "session", "action"),
 		Handler: s.webbrainTool,
 	})
@@ -644,9 +675,12 @@ Task: %s
    produced it. If the page is still loading, h5_wait_for a selector first.
 3. Plan in your head: list the concrete actions needed, in order, each addressed by a
    ref_id from the last read (fall back to text/coordinates only when no ref_id fits).
-4. Act one step at a time: webbrain click / type / press / scroll / check. After an action
-   that changes the page — and always after navigation or re-injection — re-snapshot or
-   re-read the tree before the next action; old ref_ids are invalid, so do not reuse them.
+4. Act: webbrain click / type / press / scroll / check. For several steps on the same screen
+   (filling a form, consecutive clicks/typing) use action "batch" with its steps so they run in
+   one page-side round trip — include a delay step when the page needs a beat between actions.
+   After an action that changes the page — and always after navigation or re-injection —
+   re-snapshot or re-read the tree before the next action; old ref_ids are invalid, so do not
+   reuse them.
 5. Verify: check the outcome (page info, a fresh tree read, or h5_eval) before declaring
    success. A failed or missing ref_id means the page changed under you: re-read the tree
    and retry with a fresh id — never guess a ref number.
@@ -1838,7 +1872,7 @@ func slug(target string) string {
 	return out
 }
 
-func (s *Set) h5Screenshot(_ context.Context, raw json.RawMessage) (any, error) {
+func (s *Set) h5Screenshot(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
 		Session string `json:"session"`
 		Path    string `json:"path"`
@@ -1862,7 +1896,108 @@ func (s *Set) h5Screenshot(_ context.Context, raw json.RawMessage) (any, error) 
 		}
 		caption = fmt.Sprintf("%s — saved to %s (%d bytes)", sess.Target(), a.Path, len(png))
 	}
+	// The caption's job is to make the returned pixels self-explaining: how big
+	// they are and how they map back to the viewport coordinates webbrain uses.
+	// Neither read is a capture step, so a failure here never hides the image;
+	// it only leaves the old byte-size caption (or says the viewport was
+	// unreadable) instead of inventing a ratio.
+	if imgW, imgH, err := pngSize(png); err == nil {
+		if vm, err := s.h5Viewport(ctx, sess); err == nil {
+			caption += "；" + screenshotMapping(imgW, imgH, vm.CSSW, vm.CSSH, vm.DPR, 0, 0)
+		} else {
+			caption += "；" + fmt.Sprintf("截图 %dx%d 像素，视口尺寸读取失败，无法给出坐标换算", imgW, imgH)
+		}
+	}
 	return mcp.Image{MimeType: "image/png", Data: png, Caption: caption}, nil
+}
+
+// viewportMetrics is what the page reports about its own size, read once so the
+// screenshot caption can state the pixel-to-viewport mapping.
+type viewportMetrics struct {
+	CSSW, CSSH int
+	DPR        float64
+}
+
+// h5Viewport asks the page for its viewport size and device pixel ratio. The
+// read goes through the same eval channel every other h5 tool uses, so it adds
+// no new capture path.
+func (s *Set) h5Viewport(ctx context.Context, sess *h5.Session) (viewportMetrics, error) {
+	const js = `JSON.stringify({w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio})`
+	raw, err := sess.Eval(ctx, js, 2*time.Second)
+	if err != nil {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: read viewport: %w", err)
+	}
+	var vm struct {
+		W   int     `json:"w"`
+		H   int     `json:"h"`
+		DPR float64 `json:"dpr"`
+	}
+	if err := json.Unmarshal([]byte(unwrapJSONString(raw)), &vm); err != nil {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: unreadable viewport %q", raw)
+	}
+	if vm.W <= 0 || vm.H <= 0 {
+		return viewportMetrics{}, fmt.Errorf("h5_screenshot: page reported zero viewport %dx%d", vm.W, vm.H)
+	}
+	return viewportMetrics{CSSW: vm.W, CSSH: vm.H, DPR: vm.DPR}, nil
+}
+
+// pngSize reads the width and height straight from the PNG IHDR chunk, without
+// decoding any pixels.
+func pngSize(png []byte) (w, h int, err error) {
+	const sig = "\x89PNG\r\n\x1a\n"
+	// signature(8) + length(4) + "IHDR"(4) + width(4) + height(4)
+	if len(png) < 24 || string(png[:8]) != sig {
+		return 0, 0, fmt.Errorf("h5_screenshot: not a PNG (or too short for an IHDR)")
+	}
+	w = int(binary.BigEndian.Uint32(png[16:20]))
+	h = int(binary.BigEndian.Uint32(png[20:24]))
+	if w <= 0 || h <= 0 {
+		return 0, 0, fmt.Errorf("h5_screenshot: PNG reports invalid size %dx%d", w, h)
+	}
+	return w, h, nil
+}
+
+// screenshotMapping states, in one actionable sentence, how a screenshot's
+// pixel coordinates map back to page viewport (CSS) coordinates — the space
+// webbrain's x/y use. imgW/imgH is the PNG's pixel size; cssW/cssH is the page
+// viewport size; dpr is window.devicePixelRatio; cropX/cropY is a capture
+// offset added to a pixel coordinate before scaling (0 when the whole viewport
+// is captured).
+//
+// When the two grids are the same it says so and gives no formula, because a
+// "/1" would read as a conversion that still needs applying. When they differ
+// it gives the one piece of arithmetic the model needs:
+// x_视口 = (x_像素 + crop) / dpr.
+func screenshotMapping(imgW, imgH, cssW, cssH int, dpr float64, cropX, cropY int) string {
+	if imgW <= 0 || imgH <= 0 || cssW <= 0 || cssH <= 0 {
+		return "截图或视口尺寸缺失，无法给出坐标换算"
+	}
+	scale := dpr
+	if scale <= 0 || scale != scale { // NaN or zero: fall back to the measured ratio
+		scale = float64(imgW) / float64(cssW)
+	}
+
+	if imgW == cssW && imgH == cssH && cropX == 0 && cropY == 0 && scale == 1 {
+		return fmt.Sprintf("截图 %dx%d 像素，视口 %dx%d CSS；坐标一致：截图像素即视口坐标，直接使用",
+			imgW, imgH, cssW, cssH)
+	}
+
+	scaleStr := strconv.FormatFloat(scale, 'f', -1, 64)
+	note := ""
+	if dpr > 0 && dpr == dpr {
+		note = "（DPR " + strconv.FormatFloat(dpr, 'f', -1, 64) + "）"
+	}
+	return fmt.Sprintf("截图 %dx%d 像素，视口 %dx%d CSS%s；点页面元素请用视口坐标，换算：%s，%s",
+		imgW, imgH, cssW, cssH, note, coordExpr("x", cropX, scaleStr), coordExpr("y", cropY, scaleStr))
+}
+
+// coordExpr renders one axis of the pixel-to-viewport conversion, keeping the
+// clean no-crop case free of a spurious "+ 0".
+func coordExpr(axis string, offset int, scale string) string {
+	if offset == 0 {
+		return fmt.Sprintf("%s_视口 = %s_像素 / %s", axis, axis, scale)
+	}
+	return fmt.Sprintf("%s_视口 = (%s_像素 + %d) / %s", axis, axis, offset, scale)
 }
 
 func (s *Set) h5Close(_ context.Context, raw json.RawMessage) (any, error) {
@@ -1882,33 +2017,152 @@ func (s *Set) h5Close(_ context.Context, raw json.RawMessage) (any, error) {
 	return map[string]any{"closed": a.Session}, nil
 }
 
-// webbrainTool drives a page through WebBrain's content scripts. One tool,
-// many actions: perception (page/tree/interactive/snapshot) and control
-// (click/type/press/scroll/check) over ref_ids from the tree.
-func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error) {
-	var a struct {
-		Session   string `json:"session"`
-		Action    string `json:"action"`
-		RefID     string `json:"ref_id"`
-		Text      string `json:"text"`
-		Clear     *bool  `json:"clear"`
-		Filter    string `json:"filter"`
-		MaxDepth  *int   `json:"max_depth"`
-		MaxChars  *int   `json:"max_chars"`
-		X         *int   `json:"x"`
-		Y         *int   `json:"y"`
-		Selector  string `json:"selector"`
-		TextMatch string `json:"text_match"`
-		Key       string `json:"key"`
-		Repeat    *int   `json:"repeat"`
-		Checked   *bool  `json:"checked"`
-		TimeoutMS *int   `json:"timeout_ms"`
+// webbrainAction is the union of fields a single webbrain action or one batch
+// step can carry. Pointers keep "absent" distinct from a zero value, matching
+// the optional numbers/booleans in the input schema. Batch-only fields sit at
+// the tail, so the same struct decodes both the top-level call and each step.
+type webbrainAction struct {
+	Session   string `json:"session"`
+	Action    string `json:"action"`
+	RefID     string `json:"ref_id"`
+	Text      string `json:"text"`
+	Clear     *bool  `json:"clear"`
+	Filter    string `json:"filter"`
+	MaxDepth  *int   `json:"max_depth"`
+	MaxChars  *int   `json:"max_chars"`
+	X         *int   `json:"x"`
+	Y         *int   `json:"y"`
+	Selector  string `json:"selector"`
+	TextMatch string `json:"text_match"`
+	Key       string `json:"key"`
+	Repeat    *int   `json:"repeat"`
+	Checked   *bool  `json:"checked"`
+	TimeoutMS *int   `json:"timeout_ms"`
+
+	// batch-only
+	Milliseconds  *int             `json:"milliseconds"`
+	Steps         []webbrainAction `json:"steps"`
+	StopOnError   *bool            `json:"stop_on_error"`
+	SnapshotAtEnd *bool            `json:"snapshot_at_end"`
+}
+
+// webbrainOp is one content-script invocation behind a webbrain action.
+type webbrainOp struct {
+	content string
+	params  map[string]any
+}
+
+// webbrainOps maps a webbrain action to the content-script operations that
+// implement it. snapshot is the only action with two ops (page + compact
+// tree). delay and batch are handled by the caller, never here.
+func webbrainOps(a webbrainAction) ([]webbrainOp, error) {
+	switch a.Action {
+	case "page":
+		return []webbrainOp{{content: "get_page_info"}}, nil
+	case "tree":
+		op := webbrainOp{content: "get_accessibility_tree", params: map[string]any{}}
+		if a.Filter != "" {
+			op.params["filter"] = a.Filter
+		}
+		if a.MaxDepth != nil {
+			op.params["maxDepth"] = *a.MaxDepth
+		}
+		if a.MaxChars != nil {
+			op.params["maxChars"] = *a.MaxChars
+		}
+		if a.RefID != "" {
+			op.params["ref_id"] = a.RefID
+		}
+		return []webbrainOp{op}, nil
+	case "interactive":
+		return []webbrainOp{{content: "get_interactive_elements"}}, nil
+	case "snapshot":
+		page := webbrainOp{content: "get_page_info"}
+		tree := webbrainOp{content: "get_accessibility_tree", params: map[string]any{"filter": "interactive", "maxDepth": 12}}
+		if a.MaxChars != nil {
+			tree.params["maxChars"] = *a.MaxChars
+		}
+		return []webbrainOp{page, tree}, nil
+	case "click":
+		op := webbrainOp{params: map[string]any{}}
+		if a.RefID != "" {
+			op.content = "click_ax"
+			op.params["ref_id"] = a.RefID
+		} else {
+			op.content = "click"
+			if a.Selector != "" {
+				op.params["selector"] = a.Selector
+			}
+			if a.Text != "" {
+				op.params["text"] = a.Text
+			}
+			if a.TextMatch != "" {
+				op.params["textMatch"] = a.TextMatch
+			}
+			if a.X != nil && a.Y != nil {
+				op.params["x"] = *a.X
+				op.params["y"] = *a.Y
+			}
+		}
+		return []webbrainOp{op}, nil
+	case "type":
+		op := webbrainOp{content: "type", params: map[string]any{"text": a.Text}}
+		if a.RefID != "" {
+			op.params["ref_id"] = a.RefID
+		}
+		if a.Clear != nil {
+			op.params["clear"] = *a.Clear
+		}
+		return []webbrainOp{op}, nil
+	case "press":
+		if a.Key == "" {
+			return nil, fmt.Errorf("webbrain: press requires key (Escape, Tab, Enter, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ;)")
+		}
+		op := webbrainOp{content: "press_keys", params: map[string]any{"key": a.Key}}
+		if a.Repeat != nil {
+			op.params["repeat"] = *a.Repeat
+		}
+		return []webbrainOp{op}, nil
+	case "scroll":
+		op := webbrainOp{content: "scroll", params: map[string]any{}}
+		if a.RefID != "" {
+			op.params["ref_id"] = a.RefID
+		}
+		if a.X != nil {
+			op.params["x"] = *a.X
+		}
+		if a.Y != nil {
+			op.params["y"] = *a.Y
+		}
+		return []webbrainOp{op}, nil
+	case "check":
+		if a.RefID == "" {
+			return nil, fmt.Errorf("webbrain: check requires ref_id")
+		}
+		op := webbrainOp{content: "set_checked", params: map[string]any{"ref_id": a.RefID}}
+		if a.Checked != nil {
+			op.params["checked"] = *a.Checked
+		}
+		return []webbrainOp{op}, nil
+	default:
+		return nil, fmt.Errorf("webbrain: unknown action %q (page|tree|interactive|snapshot|click|type|press|scroll|check)", a.Action)
 	}
+}
+
+// webbrainTool drives a page through WebBrain's content scripts. One tool,
+// many actions: perception (page/tree/interactive/snapshot), control
+// (click/type/press/scroll/check), and batch (several steps in one page-side
+// round trip) over ref_ids from the tree.
+func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error) {
+	var a webbrainAction
 	if err := decode(raw, &a); err != nil {
 		return nil, err
 	}
 	if a.Action == "" {
 		return nil, fmt.Errorf("webbrain: action is required")
+	}
+	if a.Action == "batch" {
+		return s.webbrainBatch(ctx, a)
 	}
 	sess, err := s.h5Session(a.Session)
 	if err != nil {
@@ -1918,109 +2172,110 @@ func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error
 		def := 60000
 		a.TimeoutMS = &def
 	}
-
-	contentAction := ""
-	params := map[string]any{}
-	switch a.Action {
-	case "page":
-		contentAction = "get_page_info"
-	case "tree":
-		contentAction = "get_accessibility_tree"
-		if a.Filter != "" {
-			params["filter"] = a.Filter
-		}
-		if a.MaxDepth != nil {
-			params["maxDepth"] = *a.MaxDepth
-		}
-		if a.MaxChars != nil {
-			params["maxChars"] = *a.MaxChars
-		}
-		if a.RefID != "" {
-			params["ref_id"] = a.RefID
-		}
-	case "interactive":
-		contentAction = "get_interactive_elements"
-	case "snapshot":
-		// page + compact tree in one call: the model's usual first look
-		page, err := h5.WebbrainAct(ctx, sess, "get_page_info", nil, time.Duration(*a.TimeoutMS)*time.Millisecond)
-		if err != nil {
-			return nil, err
-		}
-		treeParams := map[string]any{"filter": "interactive", "maxDepth": 12}
-		if a.MaxChars != nil {
-			treeParams["maxChars"] = *a.MaxChars
-		}
-		tree, err := h5.WebbrainAct(ctx, sess, "get_accessibility_tree", treeParams, time.Duration(*a.TimeoutMS)*time.Millisecond)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"page": page, "tree": tree}, nil
-	case "click":
-		if a.RefID != "" {
-			contentAction = "click_ax"
-			params["ref_id"] = a.RefID
-		} else {
-			contentAction = "click"
-			if a.Selector != "" {
-				params["selector"] = a.Selector
-			}
-			if a.Text != "" {
-				params["text"] = a.Text
-			}
-			if a.TextMatch != "" {
-				params["textMatch"] = a.TextMatch
-			}
-			if a.X != nil && a.Y != nil {
-				params["x"] = *a.X
-				params["y"] = *a.Y
-			}
-		}
-	case "type":
-		contentAction = "type"
-		if a.RefID != "" {
-			params["ref_id"] = a.RefID
-		}
-		params["text"] = a.Text
-		if a.Clear != nil {
-			params["clear"] = *a.Clear
-		}
-	case "press":
-		contentAction = "press_keys"
-		if a.Key == "" {
-			return nil, fmt.Errorf("webbrain: press requires key (Escape, Tab, Enter, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, ;)")
-		}
-		params["key"] = a.Key
-		if a.Repeat != nil {
-			params["repeat"] = *a.Repeat
-		}
-	case "scroll":
-		contentAction = "scroll"
-		if a.RefID != "" {
-			params["ref_id"] = a.RefID
-		}
-		if a.X != nil {
-			params["x"] = *a.X
-		}
-		if a.Y != nil {
-			params["y"] = *a.Y
-		}
-	case "check":
-		contentAction = "set_checked"
-		if a.RefID == "" {
-			return nil, fmt.Errorf("webbrain: check requires ref_id")
-		}
-		params["ref_id"] = a.RefID
-		if a.Checked != nil {
-			params["checked"] = *a.Checked
-		}
-	default:
-		return nil, fmt.Errorf("webbrain: unknown action %q (page|tree|interactive|snapshot|click|type|press|scroll|check)", a.Action)
-	}
-	result, err := h5.WebbrainAct(ctx, sess, contentAction, params, time.Duration(*a.TimeoutMS)*time.Millisecond)
+	ops, err := webbrainOps(a)
 	if err != nil {
 		return nil, err
 	}
-	return result, nil
+	timeout := time.Duration(*a.TimeoutMS) * time.Millisecond
+	var results []any
+	for _, op := range ops {
+		res, err := h5.WebbrainAct(ctx, sess, op.content, op.params, timeout)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, res)
+	}
+	if len(results) == 1 {
+		return results[0], nil
+	}
+	// snapshot: page + tree, assembled the same way batch assembles its steps.
+	return map[string]any{"page": results[0], "tree": results[1]}, nil
+}
+
+// webbrainBatch validates and compiles a batch request, then runs it in one
+// page-side eval. Every step is validated before the page is touched, so a
+// malformed batch never costs an eval round trip; step-level failures are
+// reported inside the result, never as a JSON-RPC error.
+func (s *Set) webbrainBatch(ctx context.Context, a webbrainAction) (any, error) {
+	if len(a.Steps) == 0 {
+		return nil, fmt.Errorf("webbrain: batch requires at least one step")
+	}
+	if len(a.Steps) > h5.WebbrainMaxBatchSteps {
+		return nil, fmt.Errorf("webbrain: batch supports at most %d steps, got %d", h5.WebbrainMaxBatchSteps, len(a.Steps))
+	}
+	compiled := make([]h5.WebbrainBatchStep, 0, len(a.Steps))
+	for i, st := range a.Steps {
+		stepNo := i + 1
+		if st.Action == "" {
+			return nil, fmt.Errorf("webbrain: batch step %d: action is required", stepNo)
+		}
+		if st.Action == "batch" {
+			return nil, fmt.Errorf("webbrain: batch cannot be nested")
+		}
+		stepTimeout := 60000
+		if st.TimeoutMS != nil && *st.TimeoutMS > 0 {
+			stepTimeout = *st.TimeoutMS
+		}
+		switch st.Action {
+		case "delay":
+			ms := 0
+			if st.Milliseconds != nil {
+				ms = *st.Milliseconds
+			}
+			if ms <= 0 {
+				return nil, fmt.Errorf("webbrain: batch step %d: delay requires milliseconds > 0", stepNo)
+			}
+			if ms > h5.WebbrainMaxDelayMS {
+				return nil, fmt.Errorf("webbrain: batch step %d: delay exceeds %dms", stepNo, h5.WebbrainMaxDelayMS)
+			}
+			compiled = append(compiled, h5.WebbrainBatchStep{
+				Action:    "delay",
+				Kind:      "delay",
+				Params:    map[string]any{"milliseconds": ms},
+				TimeoutMS: stepTimeout,
+			})
+			continue
+		}
+		ops, err := webbrainOps(st)
+		if err != nil {
+			return nil, fmt.Errorf("webbrain: batch step %d: %w", stepNo, err)
+		}
+		if len(ops) == 2 {
+			// snapshot: page + tree inside the one batch eval.
+			compiled = append(compiled, h5.WebbrainBatchStep{
+				Action:    st.Action,
+				Kind:      "snapshot",
+				Params:    ops[1].params,
+				TimeoutMS: stepTimeout,
+			})
+			continue
+		}
+		compiled = append(compiled, h5.WebbrainBatchStep{
+			Action:    st.Action,
+			Kind:      "act",
+			Content:   ops[0].content,
+			Params:    ops[0].params,
+			TimeoutMS: stepTimeout,
+		})
+	}
+
+	sess, err := s.h5Session(a.Session)
+	if err != nil {
+		return nil, err
+	}
+	stopOnError := true
+	if a.StopOnError != nil {
+		stopOnError = *a.StopOnError
+	}
+	snapshotAtEnd := false
+	if a.SnapshotAtEnd != nil {
+		snapshotAtEnd = *a.SnapshotAtEnd
+	}
+	topTimeout := 60000
+	if a.TimeoutMS != nil && *a.TimeoutMS > 0 {
+		topTimeout = *a.TimeoutMS
+	}
+	return h5.WebbrainBatch(ctx, sess, compiled, stopOnError, snapshotAtEnd, time.Duration(topTimeout)*time.Millisecond)
 }
 
 func (s *Set) h5Session(id string) (*h5.Session, error) {

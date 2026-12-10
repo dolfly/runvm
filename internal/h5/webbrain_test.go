@@ -6,6 +6,55 @@ import (
 	"testing"
 )
 
+func TestWebbrainBatchStepJSONKeys(t *testing.T) {
+	// The page-side driver reads action/kind/content/params/timeout_ms off the
+	// marshalled step; a rename in Go silently breaks the JS unless pinned.
+	step := WebbrainBatchStep{
+		Action:    "click",
+		Kind:      "act",
+		Content:   "click_ax",
+		Params:    map[string]any{"ref_id": "ref_1"},
+		TimeoutMS: 60000,
+	}
+	b, err := json.Marshal(step)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(b)
+	for _, want := range []string{
+		`"action":"click"`,
+		`"kind":"act"`,
+		`"content":"click_ax"`,
+		`"params":{"ref_id":"ref_1"}`,
+		`"timeout_ms":60000`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("marshalled step %s missing %s", got, want)
+		}
+	}
+}
+
+func TestWebbrainBatchJS(t *testing.T) {
+	steps, err := json.Marshal([]WebbrainBatchStep{
+		{Action: "delay", Kind: "delay", Params: map[string]any{"milliseconds": 500}, TimeoutMS: 60000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := webbrainBatchJS(string(steps), true, false)
+	for _, want := range []string{
+		"JSON.stringify(await (async()=>{",
+		`"action":"delay"`,
+		"const stopOnError = true;",
+		"const snapshotAtEnd = false;",
+		"window.__webbrainRun",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("webbrainBatchJS output missing %s", want)
+		}
+	}
+}
+
 func TestDecodeWebbrainPayload(t *testing.T) {
 	cases := []struct {
 		name    string
