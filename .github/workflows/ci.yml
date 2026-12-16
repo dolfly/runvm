@@ -208,6 +208,17 @@ jobs:
           HOME: /tmp
         run: python3 scripts/e2e_webbrain.py
 
+      - name: webbrain batch cross-validation e2e (DO-361, test-side)
+        # Independent rd_test additions (PR stacked on the DO-361
+        # implementation): read-step equivalence, 20-step/delay boundaries,
+        # per-step timeout, early-stop snapshot. Same assets requirement as
+        # the implementation-side webbrain e2e above.
+        timeout-minutes: 10
+        env:
+          RUNVM_ASSETS: ${{ github.workspace }}/assets
+          HOME: /tmp
+        run: python3 scripts/e2e_webbrain_batch_extra.py
+
       - name: graceful-restart ledger e2e (DO-127 B-1)
         # Regression guard for the cmd/runvm shutdown wiring: unit tests cover
         # the Set mechanics, but only a real SIGTERM to the real binary catches
