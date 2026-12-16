@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // HTTPOptions configures the Streamable HTTP transport.
@@ -16,6 +17,21 @@ type HTTPOptions struct {
 	// Token, when set, requires "Authorization: Bearer <token>". Binding to a
 	// non-loopback address without one is refused by the caller, not here.
 	Token string
+
+	// AllowedHosts declares the Host header values the transport accepts
+	// (bare hostnames, compared case-insensitively without the port). Empty
+	// means the loopback set (127.0.0.1, localhost, ::1): a non-loopback
+	// deployment must declare its host explicitly.
+	AllowedHosts []string
+
+	// MaxAuthFailures is how many consecutive bearer-token failures one
+	// source+prefix may rack up inside AuthWindow before it is answered with
+	// 429. Zero means the default (5).
+	MaxAuthFailures int
+
+	// AuthWindow is the sliding window over which auth failures are counted.
+	// Zero means the default (one minute).
+	AuthWindow time.Duration
 }
 
 const maxBody = 16 << 20 // a tools/call may carry a whole JS file
@@ -27,22 +43,39 @@ const maxBody = 16 << 20 // a tools/call may carry a whole JS file
 // pushes unsolicited messages, which is exactly what a client should expect
 // when it probes for the optional server->client stream.
 func (s *Server) Handler(opt HTTPOptions) http.Handler {
+	allowed := normalizeHosts(opt.AllowedHosts)
+	rl := newRateLimiter(opt.MaxAuthFailures, opt.AuthWindow)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
-		s.serveMCP(w, r, opt)
+		s.serveMCP(w, r, opt, allowed, rl)
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if guard(w, r, allowed) {
+			return
+		}
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, "ok\n")
 	})
 	return mux
 }
 
-func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, opt HTTPOptions) {
-	if opt.Token != "" && !validBearer(r.Header.Get("Authorization"), opt.Token) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="runvm"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, opt HTTPOptions, allowed hostSet, rl *rateLimiter) {
+	if guard(w, r, allowed) {
 		return
+	}
+
+	if opt.Token != "" {
+		key := rateKey{source: sourceHost(r.RemoteAddr), prefix: tokenPrefix(r.Header.Get("Authorization"))}
+		if !validBearer(r.Header.Get("Authorization"), opt.Token) {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="runvm"`)
+			if rl.fail(key) {
+				http.Error(w, "too many failed auth attempts", http.StatusTooManyRequests)
+				return
+			}
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		rl.reset(key)
 	}
 
 	switch r.Method {

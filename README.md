@@ -246,6 +246,8 @@ RUNVM_TOKEN=$(openssl rand -hex 16) ./bin/runvm http -addr 0.0.0.0:8765
 
 `initialize` 会返回 `Mcp-Session-Id`,本服务不强制回传。**不给 token 就只监听回环**:一个没有鉴权的端口等于让网络里的人在你的 native 模拟器里跑代码,所以 `-addr 0.0.0.0` + 无 token 会被直接拒绝。
 
+`/mcp` 入口还有**四道入站门**(来源只认回环/私网、`Origin` 一律拒、`Host` 白名单、bearer 常量时间比较 + 连续失败 429),默认零配置对回环+token 场景不变;详情与阈值见 [docs/operations.md](docs/operations.md#入站安全四道门)。
+
 ### 控制台(SPA)
 
 `runvm http` 同时在 `/` 下提供一套内嵌的单页控制台。前端是 Vite 构建链(`web/`),构建产物提交进 `internal/console/static/dist/` 并由 `go:embed` 打进单个二进制——**运行时不需要 Node、不请求任何外网资源**(零 CDN、零在线字体/图标);`make build` / `go build` / Dockerfile 在没装 Node 的环境里照常编译。

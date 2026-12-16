@@ -27,6 +27,9 @@ layout: page
 | `RUNVM_IDLE_TIMEOUT` | `30m` | 空闲多久自动关会话，如 `30m`；`0` 表示关闭 |
 | `RUNVM_HTTP_ADDR` | `127.0.0.1:8765` | `runvm http` 默认监听地址 |
 | `RUNVM_TOKEN` | 空 | HTTP 的 Bearer token |
+| `RUNVM_HTTP_ALLOWED_HOSTS` | 空（回环） | MCP 入口接受的 `Host` 值，逗号分隔；默认只接受 `127.0.0.1` / `localhost` / `::1` |
+| `RUNVM_HTTP_AUTH_MAX_FAILURES` | 5 | 同一来源 + token 前缀连续 bearer 失败多少次后返回 429 |
+| `RUNVM_HTTP_AUTH_WINDOW` | `1m` | 上述失败计数的滑动窗口，如 `1m`；`0` 用默认 |
 | `RUNVM_CONSOLE_USER` | `admin` | 控制台登录用户名 |
 | `RUNVM_CONSOLE_PASSWORD` | 空 | 控制台登录密码；未设置时启动生成随机密码打到 stderr，无内置默认密码 |
 | `RUNVM_RESOURCES_DIR` | 工作目录下 `runvm-resources` | 可写资源根目录（0700，不存在自动建） |
@@ -76,6 +79,17 @@ RUNVM_TOKEN=$(openssl rand -hex 16) runvm http -addr 0.0.0.0:8765
 - **非回环地址 + 没有 token = 拒绝启动**。一个无鉴权的端口等于让网络里的人在你的 native 模拟器里跑代码。
 - token 用常量时间比较；401 会带 `WWW-Authenticate`。
 - 容器里运行时，宿主机只暴露回环：`-p 127.0.0.1:8765:8765`。
+
+### 入站安全（四道门）
+
+`/mcp` 的每个请求在进入工具层之前，按顺序过四道门；`/healthz` 只过前三道（不需要 token）。四道门都只认 `RemoteAddr` 与请求头，**从不信任 `X-Forwarded-For` 等代理头**：这套传输是直连的，不经过会改写来源的反代。
+
+1. **来源校验**：`RemoteAddr` 的 IP 必须是回环（`127.0.0.0/8`、`::1`）或私网（RFC 1918 的 `10/8`、`172.16/12`、`192.168/16`，以及 RFC 4193 ULA `fc00::/7`）。公网来源直接 `403`。
+2. **`Origin` 一律拒**：浏览器发起的请求带 `Origin`，正常 MCP 客户端不带；带 `Origin` 即 `403`，挡 DNS rebinding。
+3. **`Host` 头校验**：只接受 `RUNVM_HTTP_ALLOWED_HOSTS`（`--allowed-hosts`）里声明的 host，比较时不看端口、大小写不敏感；默认只接受回环三件套（`127.0.0.1` / `localhost` / `::1`）。错 host 即 `403`。
+4. **bearer token 常量时间比较 + 失败限速**：token 用常量时间比较，失败带 `WWW-Authenticate` 的 `401`；同一「来源 + token 前缀」在 `RUNVM_HTTP_AUTH_WINDOW`（默认 `1m`）窗口内连续失败达到 `RUNVM_HTTP_AUTH_MAX_FAILURES`（默认 `5`）次后，后续失败改回 `429`。正确 token 永远放行并清零计数，所以只对**连续**失败限速。
+
+默认值保证「回环 + `--token`」的既有部署零配置可用；绑定私网/公网时，把实际可达的 host 写进 `--allowed-hosts`。
 
 ## 控制台
 

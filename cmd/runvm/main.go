@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -114,6 +115,9 @@ func serveHTTP(args []string) {
 	fs := flag.NewFlagSet("http", flag.ExitOnError)
 	addr := fs.String("addr", envOr("RUNVM_HTTP_ADDR", "127.0.0.1:8765"), "listen address")
 	token := fs.String("token", os.Getenv("RUNVM_TOKEN"), "require Authorization: Bearer <token> (env RUNVM_TOKEN)")
+	allowedHosts := fs.String("allowed-hosts", os.Getenv("RUNVM_HTTP_ALLOWED_HOSTS"), "comma-separated Host values the MCP endpoint accepts (env RUNVM_HTTP_ALLOWED_HOSTS); default loopback")
+	authMaxFailures := fs.Int("auth-max-failures", envInt("RUNVM_HTTP_AUTH_MAX_FAILURES", 0), "consecutive bearer failures before 429 (env RUNVM_HTTP_AUTH_MAX_FAILURES); 0 = default")
+	authWindow := fs.Duration("auth-window", envDuration("RUNVM_HTTP_AUTH_WINDOW", 0), "sliding window for counting bearer failures (env RUNVM_HTTP_AUTH_WINDOW); 0 = default")
 	_ = fs.Parse(args)
 
 	host, _, err := net.SplitHostPort(*addr)
@@ -142,7 +146,12 @@ func serveHTTP(args []string) {
 	set.StartReaper(ctx)
 	defer set.Shutdown()
 
-	mcpHandler := server.Handler(mcp.HTTPOptions{Token: *token})
+	mcpHandler := server.Handler(mcp.HTTPOptions{
+		Token:           *token,
+		AllowedHosts:    splitHosts(*allowedHosts),
+		MaxAuthFailures: *authMaxFailures,
+		AuthWindow:      *authWindow,
+	})
 
 	// Console credentials come from the environment. A missing password is
 	// generated and printed to stderr; there is deliberately no baked-in
@@ -235,6 +244,21 @@ func envOr(key, def string) string {
 	return def
 }
 
+// splitHosts parses a comma-separated host allow-list, dropping blank entries.
+func splitHosts(v string) []string {
+	if v == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // randomHex returns n random bytes as hex (2n characters). It is the console
 // password generator when RUNVM_CONSOLE_PASSWORD is unset.
 func randomHex(n int) string {
@@ -278,6 +302,9 @@ environment:
   RUNVM_MAX_SESSIONS cap on live sessions together (default 8, 0 = unlimited)
   RUNVM_IDLE_TIMEOUT close sessions unused this long, e.g. 30m (default 30m, 0 = off)
   RUNVM_TOKEN      bearer token required by runvm http
+  RUNVM_HTTP_ALLOWED_HOSTS  comma-separated Host values the MCP endpoint accepts (default loopback)
+  RUNVM_HTTP_AUTH_MAX_FAILURES  consecutive bearer failures before 429 (default 5)
+  RUNVM_HTTP_AUTH_WINDOW  sliding window for counting bearer failures, e.g. 1m (default 1m)
   RUNVM_CONSOLE_USER      console login username (default admin)
   RUNVM_CONSOLE_PASSWORD  console login password (generated and printed if unset)
   RUNVM_ASSETS     path to golem's bionic sysroot (assets/android/sdk23)
