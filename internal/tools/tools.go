@@ -2244,12 +2244,14 @@ func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error
 		return nil, err
 	}
 
-	// Structural guard (DO-493): before a control action, verify the page
-	// still matches the last observed snapshot; after a perception read,
-	// record the new baseline.
+	// Structural guard (DO-493/DO-498): before a control action, re-inject the
+	// webbrain scripts if a navigation dropped them, then verify the page still
+	// matches the last observed snapshot; after a perception read, record the
+	// new baseline. Injection must precede sampling, or a full page navigation
+	// leaves the fingerprint nil and the guard passes the first action.
 	kind := webbrainActionKind(a.Action)
 	if kind == "act" {
-		if err := h5.CheckWebbrainGuard(ctx, sess); err != nil {
+		if err := h5.EnsureWebbrainThenGuard(ctx, sess); err != nil {
 			return nil, err
 		}
 	}
@@ -2367,7 +2369,7 @@ func (s *Set) webbrainBatch(ctx context.Context, a webbrainAction) (any, error) 
 	// last observed snapshot, so a stale ref that still resolves to a changed
 	// screen is refused before the whole batch eval is spent.
 	if webbrainBatchHasAct(compiled) {
-		if err := h5.CheckWebbrainGuard(ctx, sess); err != nil {
+		if err := h5.EnsureWebbrainThenGuard(ctx, sess); err != nil {
 			return nil, err
 		}
 	}

@@ -160,12 +160,31 @@ func webbrainFingerprint(ctx context.Context, s *Session) (*WebbrainFingerprint,
 // CheckWebbrainGuard samples the current fingerprint and refuses the pending
 // control action when the page no longer matches the last observed snapshot.
 // It is the execution-time second gate behind DO-363's ref-id validity check.
+//
+// Callers that sit in front of a page action must call EnsureWebbrainThenGuard
+// instead: sampling before injection reads a nil fingerprint after a full page
+// navigation and silently passes the first post-navigation action (DO-498).
 func CheckWebbrainGuard(ctx context.Context, s *Session) error {
 	cur, err := webbrainFingerprint(ctx, s)
 	if err != nil {
 		return err
 	}
 	return s.checkWebbrainGuard(cur, webbrainGuardThreshold())
+}
+
+// EnsureWebbrainThenGuard re-injects the WebBrain scripts if a full page
+// navigation dropped the page globals, then samples the structural fingerprint
+// and checks it against the last observed baseline. The order is the whole
+// point: sampling before injection reads a nil fingerprint (the shim that
+// defines __webbrainFingerprint is gone with the old document), so the guard
+// would pass the very first control action after a navigation — exactly the
+// action most likely to land on the wrong screen. Injecting first makes the
+// guard refuse it with the same ref_stale-family error the second action gets.
+func EnsureWebbrainThenGuard(ctx context.Context, s *Session) error {
+	if err := EnsureWebbrain(ctx, s); err != nil {
+		return err
+	}
+	return CheckWebbrainGuard(ctx, s)
 }
 
 // RecordWebbrainFingerprint samples the current fingerprint and stores it as
