@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -181,6 +182,121 @@ func TestHealthz(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("status = %d", resp.StatusCode)
 	}
+}
+
+// serveMCPRequest drives the handler directly (no real socket), so a test can
+// pin RemoteAddr to loopback and trip exactly one gate at a time.
+func serveMCPRequest(t *testing.T, opt HTTPOptions, method, target, body string, mutate func(*http.Request)) *httptest.ResponseRecorder {
+	t.Helper()
+	srv := newTestServer()
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	req.RemoteAddr = "127.0.0.1:12345" // loopback, so only the gate under test trips
+	if mutate != nil {
+		mutate(req)
+	}
+	rr := httptest.NewRecorder()
+	srv.Handler(opt).ServeHTTP(rr, req)
+	return rr
+}
+
+func TestAllowedSource(t *testing.T) {
+	cases := []struct {
+		addr string
+		want bool
+	}{
+		{"127.0.0.1:1234", true},
+		{"[::1]:1234", true},
+		{"10.0.0.5:1234", true},
+		{"172.16.0.1:1234", true},
+		{"192.168.1.7:1234", true},
+		{"[fd00::1]:1234", true}, // ULA
+		{"8.8.8.8:1234", false},
+		{"203.0.113.7:1234", false},
+		{"not-an-ip:1234", false},
+	}
+	for _, c := range cases {
+		if got := allowedSource(c.addr); got != c.want {
+			t.Errorf("allowedSource(%q) = %v, want %v", c.addr, got, c.want)
+		}
+	}
+}
+
+func TestMCPRejectsNonPrivateSource(t *testing.T) {
+	rr := serveMCPRequest(t, HTTPOptions{}, http.MethodPost, "http://127.0.0.1/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(req *http.Request) {
+			req.RemoteAddr = "203.0.113.7:55555"
+		})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rr.Code)
+	}
+}
+
+func TestMCPRejectsOrigin(t *testing.T) {
+	rr := serveMCPRequest(t, HTTPOptions{}, http.MethodPost, "http://127.0.0.1/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(req *http.Request) {
+			req.Header.Set("Origin", "https://evil.example")
+		})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rr.Code)
+	}
+}
+
+func TestMCPRejectsUndeclaredHost(t *testing.T) {
+	rr := serveMCPRequest(t, HTTPOptions{}, http.MethodPost, "http://127.0.0.1/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`, func(req *http.Request) {
+			req.Host = "evil.example"
+		})
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403", rr.Code)
+	}
+}
+
+func TestMCPAllowsDeclaredHost(t *testing.T) {
+	rr := serveMCPRequest(t, HTTPOptions{AllowedHosts: []string{"runvm.example.com"}},
+		http.MethodPost, "http://runvm.example.com/mcp",
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`, nil)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rr.Code)
+	}
+}
+
+func TestMCPRateLimitsAuthFailures(t *testing.T) {
+	ts := httpServer(t, HTTPOptions{Token: "s3cret"})
+	ping := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	for i := 0; i < defaultAuthFailures; i++ {
+		resp, _ := post(t, ts.URL, ping, map[string]string{"Authorization": "Bearer wrong"})
+		if i < defaultAuthFailures-1 {
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Fatalf("failure %d: status = %d, want 401", i+1, resp.StatusCode)
+			}
+		} else if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("failure %d: status = %d, want 429", i+1, resp.StatusCode)
+		}
+	}
+
+	// A correct token always succeeds and resets the counter.
+	resp, _ := post(t, ts.URL, ping, map[string]string{"Authorization": "Bearer s3cret"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("correct token after throttle: status = %d, want 200", resp.StatusCode)
+	}
+}
+
+func TestRateLimiterConcurrent(t *testing.T) {
+	rl := newRateLimiter(0, 0)
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := rateKey{source: "127.0.0.1", prefix: "abc"}
+			for j := 0; j < 100; j++ {
+				rl.fail(key)
+				rl.reset(key)
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestHTTPProgressUsesSSE(t *testing.T) {
