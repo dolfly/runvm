@@ -1,9 +1,14 @@
 package h5
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -183,6 +188,150 @@ func TestCheckWebbrainGuardNilSample(t *testing.T) {
 	s.recordWebbrainFingerprint(nil)
 	if err := s.checkWebbrainGuard(&WebbrainFingerprint{Origin: "https://x", Path: "/a", Elements: []string{"a"}}, 0.6); err != nil {
 		t.Errorf("nil record must not clobber the baseline, got %v", err)
+	}
+}
+
+// readEvalCmd reads one host command line from the pipe and asserts it is an
+// eval. fakeSession's host side is the read end of an os.Pipe, and each eval is
+// written as one JSON line, so a bufio.Reader created once drives the whole
+// ping-pong without dropping buffered bytes.
+func readEvalCmd(t *testing.T, br *bufio.Reader) hostCmd {
+	t.Helper()
+	line, err := br.ReadBytes('\n')
+	if err != nil {
+		t.Fatalf("read eval command: %v", err)
+	}
+	var cmd hostCmd
+	if err := json.Unmarshal(line, &cmd); err != nil {
+		t.Fatalf("decode eval command %q: %v", line, err)
+	}
+	if cmd.Op != "eval" {
+		t.Fatalf("host command op = %q, want eval", cmd.Op)
+	}
+	return cmd
+}
+
+// deliverEvalResult answers an eval command the way a page host would, with a
+// success result string. webframe formats a returned JS string as JSON, so the
+// Result here is the raw formatted text (e.g. `"ready"` for the string ready).
+func deliverEvalResult(t *testing.T, s *Session, cmd hostCmd, result string) {
+	t.Helper()
+	ok := true
+	s.deliver(hostMsg{ID: cmd.ID, OK: &ok, Result: result})
+}
+
+// TestEnsureWebbrainThenGuardRefusesFirstActionAfterNavigation is the DO-498
+// regression test. It drives EnsureWebbrainThenGuard through a fake host whose
+// page has just navigated: __webbrainReady is missing, so the guard must
+// re-inject first, then sample the new page's fingerprint. The new page differs
+// from the recorded baseline, so the first control action must be refused with
+// the ref_stale-family sentinel instead of passing on a nil sample.
+func TestEnsureWebbrainThenGuardRefusesFirstActionAfterNavigation(t *testing.T) {
+	s, r := fakeSession(t)
+	br := bufio.NewReader(r)
+
+	// Baseline recorded during an earlier perception read of page A.
+	s.recordWebbrainFingerprint(&WebbrainFingerprint{
+		Origin:   "https://example.com",
+		Path:     "/a",
+		Elements: []string{"a#signup.btn", "button.btn", "input#user"},
+	})
+
+	// Point the injector at stub assets: the fake host never executes the
+	// scripts, it only needs the files to exist so InjectWebbrain can read them.
+	base := t.TempDir()
+	dir := filepath.Join(base, "h5", "webbrain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range webbrainFiles {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("// stub\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("RUNVM_ASSETS", base)
+
+	done := make(chan error, 1)
+	go func() { done <- EnsureWebbrainThenGuard(context.Background(), s) }()
+
+	// 1. Ready probe: a full navigation wiped the page globals.
+	cmd := readEvalCmd(t, br)
+	if !strings.Contains(cmd.JS, "__webbrainReady") {
+		t.Fatalf("first eval must be the ready probe, got %q", cmd.JS)
+	}
+	deliverEvalResult(t, s, cmd, `"missing"`)
+
+	// 2..N. Script re-injection, one eval per file.
+	for i := 0; i < len(webbrainFiles); i++ {
+		cmd = readEvalCmd(t, br)
+		if !strings.Contains(cmd.JS, "// stub") {
+			t.Fatalf("injection eval %d must carry the stub script, got %q", i, cmd.JS)
+		}
+		deliverEvalResult(t, s, cmd, `"ok"`)
+	}
+
+	// Post-injection verification probe: injection stuck.
+	cmd = readEvalCmd(t, br)
+	if !strings.Contains(cmd.JS, "__webbrainReady") {
+		t.Fatalf("expected the post-injection ready probe, got %q", cmd.JS)
+	}
+	deliverEvalResult(t, s, cmd, `"ready"`)
+
+	// Fingerprint sample: the page is now B, whose structure differs from A.
+	cmd = readEvalCmd(t, br)
+	if !strings.Contains(cmd.JS, "__webbrainFingerprint") {
+		t.Fatalf("expected the fingerprint sample, got %q", cmd.JS)
+	}
+	fpJSON, err := json.Marshal(WebbrainFingerprint{
+		Origin:   "https://example.com",
+		Path:     "/b",
+		Elements: []string{"div#nav", "span#x"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The page returns the fingerprint as a JSON string; webframe formats that
+	// string as JSON again, so the host result is the JSON-encoded JSON string.
+	result, err := json.Marshal(string(fpJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverEvalResult(t, s, cmd, string(result))
+
+	if err := <-done; !errors.Is(err, ErrWebbrainScreenChanged) {
+		t.Fatalf("first post-navigation action: got %v, want ErrWebbrainScreenChanged", err)
+	}
+}
+
+// TestGuardRefusalDoesNotUpdateBaseline covers acceptance #2: a refused action
+// must not touch the baseline, so the second post-navigation action is refused
+// the same way (the baseline stays stale until the caller re-reads the page).
+func TestGuardRefusalDoesNotUpdateBaseline(t *testing.T) {
+	baseline := &WebbrainFingerprint{
+		Origin:   "https://example.com",
+		Path:     "/a",
+		Elements: []string{"a#signup.btn", "button.btn"},
+	}
+	s := NewDetached("about:blank", true)
+	s.recordWebbrainFingerprint(baseline)
+
+	pageB := &WebbrainFingerprint{
+		Origin:   "https://example.com",
+		Path:     "/b",
+		Elements: []string{"div#nav", "span#x"},
+	}
+
+	for i := 0; i < 2; i++ {
+		if err := s.checkWebbrainGuard(pageB, WebbrainGuardDefaultThreshold); !errors.Is(err, ErrWebbrainScreenChanged) {
+			t.Fatalf("action %d: got %v, want ErrWebbrainScreenChanged", i+1, err)
+		}
+	}
+
+	s.guardMu.Lock()
+	still := s.guard
+	s.guardMu.Unlock()
+	if still != baseline {
+		t.Error("a refused action must not replace the baseline")
 	}
 }
 
