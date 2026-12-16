@@ -157,6 +157,38 @@ func TestWebbrainToolUnknownAction(t *testing.T) {
 	}
 }
 
+func TestWebbrainActionKind(t *testing.T) {
+	for action, want := range map[string]string{
+		"tree":        "perceive",
+		"interactive": "perceive",
+		"snapshot":    "perceive",
+		"click":       "act",
+		"type":        "act",
+		"press":       "act",
+		"scroll":      "act",
+		"check":       "act",
+		"page":        "other",
+		"batch":       "other",
+		"delay":       "other",
+	} {
+		if got := webbrainActionKind(action); got != want {
+			t.Errorf("webbrainActionKind(%q) = %q, want %q", action, got, want)
+		}
+	}
+}
+
+func TestWebbrainBatchHasAct(t *testing.T) {
+	if webbrainBatchHasAct(nil) {
+		t.Error("nil steps should have no act")
+	}
+	if webbrainBatchHasAct([]h5.WebbrainBatchStep{{Kind: "delay"}, {Kind: "snapshot"}}) {
+		t.Error("delay+snapshot steps should have no act")
+	}
+	if !webbrainBatchHasAct([]h5.WebbrainBatchStep{{Kind: "snapshot"}, {Kind: "act", Content: "click_ax"}}) {
+		t.Error("a batch with a control step should report act")
+	}
+}
+
 func TestWebbrainOpsMapping(t *testing.T) {
 	maxDepth := 5
 	maxChars := 1000

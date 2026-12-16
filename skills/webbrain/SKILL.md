@@ -68,6 +68,13 @@ role/name/ref), `snapshot` (page + compact tree, first look), `click`
   `webbrain` tool re-injects automatically, but the tree must be re-read —
   navigation or re-injection always invalidates old ref_ids, so re-read
   unconditionally rather than guessing whether the page changed.
+- **Structural guard**: a control action (`click`/`type`/`press`/`scroll`/
+  `check`) is refused before dispatch when the page's interactive structure no
+  longer matches the last read (`tree`/`interactive`/`snapshot`) — error
+  carries `ref_stale` and "page structure changed, please re-snapshot". This
+  catches the case where a ref still resolves but the screen changed under it.
+  On that error, re-read the tree and retry with a fresh ref_id; it is not a
+  permission or timeout problem.
 - `press` supports only Escape, Tab, Enter, the four arrows and `;`.
 - The MCP prompt `webbrain-automate` renders this same plan as an instantiable
   workflow — prefer `prompts/get webbrain-automate {task, url}` when the client

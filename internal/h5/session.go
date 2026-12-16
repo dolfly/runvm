@@ -56,6 +56,11 @@ type Session struct {
 	lines   []Line
 	closed  bool
 
+	// webbrain structural guard (DO-493): the last observed screen fingerprint,
+	// recorded after a perception read and checked before each control action.
+	guardMu sync.Mutex
+	guard   *WebbrainFingerprint
+
 	ready chan struct{}
 	done  chan struct{}
 	exit  int
