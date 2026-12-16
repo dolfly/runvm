@@ -31,9 +31,11 @@ func webbrainDir() string {
 }
 
 // webbrainFiles is the load order: the shim must install the chrome.runtime
-// stub and listener capture before the two scripts register their handlers,
-// and accessibility-tree.js must load before content.js references it.
-var webbrainFiles = []string{"shim.js", "accessibility-tree.js", "content.js"}
+// stub and listener capture before the scripts register their handlers,
+// accessibility-tree.js must load before content.js references it, and
+// actionability.js (runvm's own MIT module) sits between them so it can wrap
+// the ref minting/lookup exports accessibility-tree.js defines.
+var webbrainFiles = []string{"shim.js", "accessibility-tree.js", "actionability.js", "content.js"}
 
 // webbrainPresent reports whether the script directory is usable.
 func webbrainPresent(dir string) bool {

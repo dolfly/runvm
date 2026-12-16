@@ -507,3 +507,75 @@ func TestReadPathsTouchLastUsed(t *testing.T) {
 		t.Error("ios_imports must touch the session's last_used")
 	}
 }
+
+// TestWebbrainGuardOp pins which actions get the DO-494 actionability
+// pre-check: only ref-addressed control actions are gated. Perception actions
+// never gate (they read or mint refs), a click by text/selector/coords is
+// resolved by content.js's own matching, and batch is deliberately absent —
+// batch steps dispatch content actions directly, and adding a guard step to
+// every batch step would regress DO-361's one-eval contract.
+func TestWebbrainGuardOp(t *testing.T) {
+	cases := []struct {
+		name string
+		in   webbrainAction
+		want string // "" means nil guard
+	}{
+		{"click ref", webbrainAction{Action: "click", RefID: "ref_1"}, "check_actionability"},
+		{"type ref", webbrainAction{Action: "type", RefID: "ref_2"}, "check_actionability"},
+		{"scroll ref", webbrainAction{Action: "scroll", RefID: "ref_3"}, "check_actionability"},
+		{"check ref", webbrainAction{Action: "check", RefID: "ref_4"}, "check_actionability"},
+		{"click text (no ref)", webbrainAction{Action: "click", Text: "Save"}, ""},
+		{"click coords (no ref)", webbrainAction{Action: "click"}, ""},
+		{"page", webbrainAction{Action: "page", RefID: "ref_5"}, ""},
+		{"tree", webbrainAction{Action: "tree", RefID: "ref_5"}, ""},
+		{"snapshot", webbrainAction{Action: "snapshot", RefID: "ref_5"}, ""},
+		{"interactive", webbrainAction{Action: "interactive", RefID: "ref_5"}, ""},
+		{"press (no ref concept)", webbrainAction{Action: "press", Key: "Enter"}, ""},
+		{"batch", webbrainAction{Action: "batch", RefID: "ref_5"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			guard := webbrainGuardOp(tc.in)
+			if tc.want == "" {
+				if guard != nil {
+					t.Errorf("webbrainGuardOp(%+v) = %+v, want nil", tc.in, guard)
+				}
+				return
+			}
+			if guard == nil {
+				t.Fatalf("webbrainGuardOp(%+v) = nil, want %q", tc.in, tc.want)
+			}
+			if guard.content != tc.want {
+				t.Errorf("guard.content = %q, want %q", guard.content, tc.want)
+			}
+			if guard.params["ref_id"] != tc.in.RefID {
+				t.Errorf("guard.params[ref_id] = %v, want %q", guard.params["ref_id"], tc.in.RefID)
+			}
+			if guard.params["action"] != tc.in.Action {
+				t.Errorf("guard.params[action] = %v, want %q", guard.params["action"], tc.in.Action)
+			}
+		})
+	}
+}
+
+func TestWebbrainGuardPassed(t *testing.T) {
+	cases := []struct {
+		name string
+		in   any
+		want bool
+	}{
+		{"success true", map[string]any{"success": true, "actionable": true}, true},
+		{"occluded refused", map[string]any{"success": false, "actionable": false, "code": "occluded"}, false},
+		{"stale_epoch refused", map[string]any{"success": false, "actionable": false, "code": "stale_epoch"}, false},
+		{"non-object passes", "unexpected", true},
+		{"object without success passes", map[string]any{"code": "occluded"}, true},
+		{"nil passes", nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := webbrainGuardPassed(tc.in); got != tc.want {
+				t.Errorf("webbrainGuardPassed(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}

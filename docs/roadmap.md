@@ -23,12 +23,15 @@ layout: page
 | 运行态台账（`sessions.json` 落盘 + 重启后 `restored`/`stale` 区分 + 损坏/版本不覆盖） | ✅ | ✅ | ✅ |
 | 浏览器 profile 持久化（cookie/localStorage 落盘，重启后同 id 恢复） | ✅ 实测 | ✅ 代码路径，未真机验证 | ⚠️ 只能改 `HOME`，未验证 |
 | webbrain 批量动作（batch：同屏多步一次页内 eval，stop_on_error + snapshot_at_end + delay 步） | ✅ 实测 | ✅ 代码路径，未真机验证 | ✅ 代码路径，未真机验证 |
+| webbrain 可操作性契约（ref frame epoch + 遮挡/视口/渲染/文本归一化规则表 + 契约 fixture 门） | ✅ 实测 | ✅ 代码路径，未真机验证 | ✅ 代码路径，未真机验证 |
 
 ## 还没做
 
 **运行态持久化的剩余缺口**。台账与 profile 已落地（见上）；剩下的是平台与语义边界：macOS 只能改 `HOME`（WKWebView 无目录 API，未验证），Windows 的 profile 未真机验证；台账不保存 android/ios 模拟器状态（只留记录）；profile 目录没有 GC，删数据目录是唯一的回收方式。
 
-**webbrain batch 只覆盖同屏多步**。`batch` 把同一屏内的多步动作压成一次页内 eval，但跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树；批内 `delay` 上限 10 秒，更长的等待用 `h5_wait_for`。这既是设计边界，也是与本卡同时落地的 [DO-363 ref 契约](docs/tools.md) 的同一套口径。
+**webbrain batch 只覆盖同屏多步**。`batch` 把同一屏内的多步动作压成一次页内 eval，但跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树；批内 `delay` 上限 10 秒，更长的等待用 `h5_wait_for`。这既是设计边界，也是 [DO-363 ref 契约](docs/webbrain-contract.md) 的同一套口径。
+
+**webbrain 契约差分门只对 fixture，不对真实 Maestro**。可操作性规则（遮挡/视口/渲染/文本归一化/ref epoch）以 `contract/webbrain/fixtures.json` 为唯一真源，CI 契约 job 全过才算过；runvm 没有第二套 driver 可比，DO-488 抄件里「每日对真实 Maestro 跑差分」**刻意不移植**，不假装有可比对侧。见 [webbrain 可操作性与 ref 契约](docs/webbrain-contract.md)。
 
 **截图缩放/裁剪**。`h5_screenshot` 目前按页面实际尺寸截图（截图像素 = 视口 CSS × DPR），不提供 `scale`/`clip` 参数；caption 写清截图像素与视口坐标的换算口径，但缩放/裁剪本身是另一件事，还没做。
 
