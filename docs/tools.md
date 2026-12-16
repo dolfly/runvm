@@ -143,7 +143,16 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 
 阈值默认 **0.6**（偏保守：相似度 < 0.6 即拒绝，0.3~0.6 灰色地带按拒绝处理），可用环境变量 `RUNVM_WEBBRAIN_GUARD_THRESHOLD`（0~1，非法值回退默认）覆盖。SPA 的 app 根由页面侧探测 `#root`/`#app`/`#__next`/`#nuxt`（命中其一即视为 SPA）：path 变化但 app 根不变时视为同屏路由、交由元素 Jaccard 判定；未命中任一时 path 必须严格一致，避免共享 `<body>` 让跨页导航漏过。
 
-**batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。含控制步的 batch 会在整批 eval 前先过同一道结构守卫；`snapshot_at_end` 的批内快照会刷新守卫基线。
+面向 `ref_id` 的控制动作（`click`/`type`/`scroll`/`check`）派发前先过一次**可操作性判定**（element 级，DO-494），不通过就带
+错误码失败而不是硬点：`occluded`（被弹层/固定底栏/键盘盖住）、`not_actionable`（`display:none` /
+`visibility:hidden` / 尺寸 0 / `opacity:0`）、`out_of_viewport`（先滚动再点，滚不动才失败）、
+`stale_epoch`（来自更早 snapshot 的 ref；每次树读取递增一个 epoch）。文本匹配前做全半角 + 空白归一化。
+完整规则表、fixture 与差分门的「不移植」说明见 [webbrain 可操作性与 ref 契约](webbrain-contract.md)。
+
+两道守卫互补、先后执行：结构守卫在前（管「ref 还在但屏幕变了」），可操作性判定在后（管「这次快照下这个元素能不能点」）。
+
+**batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。含控制步的 batch 会在整批 eval 前先过同一道结构守卫；`snapshot_at_end` 的批内快照会刷新守卫基线；批内不挂 element 级可操作性守卫（该守卫只作用于单次面向 `ref_id` 的动作）。
+
 
 ## 资源
 

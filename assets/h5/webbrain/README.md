@@ -9,15 +9,16 @@ runvm's H5 backend the same page-perception and page-control capabilities:
 |---|---|---|
 | `shim.js` | runvm-authored (MIT) | stubs `chrome.runtime`, captures the `onMessage` handlers the scripts register, and exposes `window.__webbrainRun(action, params)` |
 | `accessibility-tree.js` | `accessibility-tree.js` | flat indented accessibility tree with `ref_id`s valid only against the snapshot that produced them (`__generateAccessibilityTree`, `__wb_ax_lookup`, ...) |
+| `actionability.js` | runvm-authored (MIT) | the explicit actionability rule table + ref-frame epoch (occluded / out_of_viewport / not_actionable / stale_epoch), answering the `check_actionability` content action |
 | `content.js` | `content.js` | page reading + DOM actions: click/click_ax, type, press_keys, scroll, set_checked, get_page_info, get_interactive_elements, wait_for_stable, extract_data, ... |
 
 ## License
 
 `accessibility-tree.js` and `content.js` are
 [GPL-3.0-or-later](./LICENSE) (WebBrain's own license; see the copied
-`LICENSE` file here). `shim.js` is MIT. The scripts are loaded at runtime as
-asset files (the same pattern runvm uses for the bionic sysroot) and are not
-compiled into the runvm binary.
+`LICENSE` file here). `shim.js` and `actionability.js` are MIT (runvm's own
+code). The scripts are loaded at runtime as asset files (the same pattern
+runvm uses for the bionic sysroot) and are not compiled into the runvm binary.
 
 ## How it is used
 
@@ -29,3 +30,8 @@ compiled into the runvm binary.
 
 If a session's page navigates away (full reload), the globals are lost; the
 `webbrain` tool re-injects automatically before the next call.
+
+`actionability.js` is loaded between `accessibility-tree.js` and `content.js`:
+it wraps the ref minting/lookup exports so every snapshot bumps the ref-frame
+epoch and ref-addressed actions can be gated by `check_actionability`. See
+`docs/webbrain-contract.md` for the rule table and the fixture gate.

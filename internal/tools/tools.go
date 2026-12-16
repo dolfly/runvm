@@ -401,6 +401,13 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"snapshot (page + compact tree in one call), click, type, press, scroll, check, and " +
 			"batch (run up to 20 steps — click/type/press/scroll/check/snapshot, or delay — in one page-side " +
 			"round trip, with stop_on_error and an optional snapshot_at_end). " +
+			"Ref-addressed control actions (click/type/scroll/check with ref_id) are gated by an explicit " +
+			"actionability contract before dispatch: click is refused with occluded (covered by an " +
+			"overlay/bottom bar/keyboard), not_actionable (display:none, visibility:hidden, zero size, or " +
+			"opacity 0), or out_of_viewport (scroll into view first, then fail only if scrolling cannot " +
+			"help) instead of hard-clicking; every ref-addressed action is refused with stale_epoch when its " +
+			"ref comes from an older snapshot (each snapshot bumps the epoch). Text matching normalizes " +
+			"full/half-width and whitespace before comparing. " +
 			"Prefer ref_id from the most recent read for precision; coordinates and text matching are fallbacks. " +
 			"x/y are viewport (CSS) coordinates, not screenshot pixels（`x/y` 为视口坐标，不是截图像素）— " +
 			"see h5_screenshot's caption for the pixel-to-viewport conversion. " +
@@ -409,7 +416,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		InputSchema: object(map[string]any{
 			"session":    str("Session id from h5_open (opened with webbrain: true)"),
 			"action":     str("page | tree | interactive | snapshot | click | type | press | scroll | check | batch"),
-			"ref_id":     str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot; re-read after navigation or re-injection (click/type/scroll/check)"),
+			"ref_id":     str("ref_id from the most recent tree/interactive/snapshot read — valid only against that page snapshot (each snapshot bumps the ref epoch); re-read after navigation, re-injection, or any newer read (click/type/scroll/check)"),
 			"text":       str("Text to type (type) or to click by visible text (click with text_match)"),
 			"clear":      boolean("Clear the field before typing (type)"),
 			"filter":     str("Tree filter: all | visible | interactive (tree, default all)"),
@@ -2174,6 +2181,41 @@ func webbrainBatchHasAct(steps []h5.WebbrainBatchStep) bool {
 	return false
 }
 
+// webbrainGuardOp returns the actionability pre-check for a ref-addressed
+// control action, or nil when the action needs no guard: perception actions
+// (page/tree/interactive/snapshot) mint or read refs instead of acting, and a
+// click by text/selector/coordinates is resolved by content.js's own matching
+// (which already performs its own checks). The guard is dispatched as the
+// content-script action "check_actionability", answered by runvm's MIT
+// actionability.js module, and fails with a contract error code — occluded /
+// not_actionable / out_of_viewport / stale_epoch — instead of hard-clicking.
+func webbrainGuardOp(a webbrainAction) *webbrainOp {
+	if a.RefID == "" {
+		return nil
+	}
+	switch a.Action {
+	case "click", "type", "scroll", "check":
+		return &webbrainOp{content: "check_actionability", params: map[string]any{"ref_id": a.RefID, "action": a.Action}}
+	}
+	return nil
+}
+
+// webbrainGuardPassed reports whether a check_actionability response lets the
+// action proceed. The module answers {success:bool, actionable:bool, code};
+// success is authoritative. A malformed or missing response is treated as a
+// pass so a broken guard can never silently block a page action — the failure
+// would surface from the action itself instead.
+func webbrainGuardPassed(res any) bool {
+	m, ok := res.(map[string]any)
+	if !ok {
+		return true
+	}
+	if v, ok := m["success"].(bool); ok {
+		return v
+	}
+	return true
+}
+
 // webbrainTool drives a page through WebBrain's content scripts. One tool,
 // many actions: perception (page/tree/interactive/snapshot), control
 // (click/type/press/scroll/check), and batch (several steps in one page-side
@@ -2213,6 +2255,21 @@ func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error
 	}
 
 	timeout := time.Duration(*a.TimeoutMS) * time.Millisecond
+
+	// Gate ref-addressed control actions on the actionability contract first.
+	// The guard result is a page-side response object (success/code/error), not
+	// a transport error; when it refuses, surface it verbatim as the tool's
+	// result so the model reads which rule refused it.
+	if guard := webbrainGuardOp(a); guard != nil {
+		guardRes, err := h5.WebbrainAct(ctx, sess, guard.content, guard.params, timeout)
+		if err != nil {
+			return nil, err
+		}
+		if !webbrainGuardPassed(guardRes) {
+			return guardRes, nil
+		}
+	}
+
 	var results []any
 	for _, op := range ops {
 		res, err := h5.WebbrainAct(ctx, sess, op.content, op.params, timeout)

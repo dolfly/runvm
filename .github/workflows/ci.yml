@@ -40,6 +40,24 @@ jobs:
       - name: test
         run: go test ./...
 
+  contract:
+    # The webbrain actionability rules ship as a page script (assets/h5/webbrain)
+    # and as declarative fixtures (contract/webbrain). This job runs the
+    # fixtures against the page script in Node — the same single source of
+    # truth the Go driver loads into the page — so any drift between the rule
+    # table, the fixtures and the implementation fails the gate. No npm
+    # install: the runner uses Node built-ins only.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: webbrain actionability contract
+        run: node scripts/contract_actionability.js
+
   web:
     # The frontend ships as committed build output (no Node at Go build time),
     # so this job proves the source still reproduces that output exactly.
