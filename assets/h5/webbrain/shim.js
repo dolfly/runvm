@@ -92,5 +92,74 @@
     });
   };
 
+  /**
+   * Screen-structure fingerprint (structural guard, DO-493).
+   *
+   * Samples the page's *interactive structure* — the set of id/class/role
+   * signatures of elements that can be clicked or typed into — plus
+   * origin/path and, when one exists, the SPA app-root signature. The Go side
+   * keeps the previous fingerprint and compares the two with Jaccard
+   * similarity before dispatching a control action, so a stale ref_id that
+   * still resolves to a *different* screen refuses instead of silently
+   * clicking the wrong thing.
+   *
+   * Text changes never move the fingerprint: only the interactive-element
+   * identity set (tag/id/class/role) is sampled, never names or text content.
+   */
+  window.__webbrainFingerprint = function () {
+    function classTokens(el) {
+      var cls = el && el.className;
+      if (!cls) return '';
+      // SVGAnimatedString (SVG class) exposes its value under .baseVal.
+      var raw = typeof cls === 'object' && cls.baseVal ? cls.baseVal : String(cls);
+      var parts = raw.trim().split(/\s+/).filter(Boolean).sort();
+      return parts.length ? '.' + parts.join('.') : '';
+    }
+    function sig(el) {
+      var tag = String(el.tagName || '').toLowerCase();
+      var id = el.id ? '#' + el.id : '';
+      var role = el.getAttribute ? (el.getAttribute('role') || '') : '';
+      return tag + id + classTokens(el) + (role ? '[' + role + ']' : '');
+    }
+    var interactiveRoles = /^(button|link|checkbox|radio|textbox|combobox|menuitem|menuitemcheckbox|menuitemradio|option|tab|switch|slider|spinbutton|searchbox|listbox|gridcell)$/;
+    function isInteractive(el) {
+      if (!el || el.nodeType !== 1) return false;
+      var tag = String(el.tagName || '').toLowerCase();
+      if (tag === 'a' || tag === 'button' || tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'summary') return true;
+      if (el.getAttribute) {
+        var ce = el.getAttribute('contenteditable');
+        if (ce !== null && ce !== 'false') return true;
+        if (el.hasAttribute('onclick')) return true;
+        if (el.hasAttribute('tabindex')) return true;
+        var role = el.getAttribute('role') || '';
+        if (role && interactiveRoles.test(role)) return true;
+      }
+      return false;
+    }
+    // App root: the first matching SPA mount selector wins. When none matches,
+    // root stays empty and the Go side treats a path change as a hard screen
+    // change (a normal multi-page site), so a stale ref can never slip through
+    // on the strength of a shared <body>.
+    var root = '';
+    var rootSelectors = ['#root', '#app', '#__next', '#nuxt'];
+    for (var i = 0; i < rootSelectors.length; i++) {
+      var r = document.querySelector(rootSelectors[i]);
+      if (r) { root = sig(r); break; }
+    }
+    var seen = {};
+    var candidates = document.querySelectorAll('a, button, input, select, textarea, summary, [contenteditable], [onclick], [role], [tabindex]');
+    for (var j = 0; j < candidates.length; j++) {
+      var el = candidates[j];
+      if (!isInteractive(el)) continue;
+      seen[sig(el)] = true;
+    }
+    return {
+      origin: location.origin || '',
+      path: location.pathname + location.search,
+      root: root,
+      elements: Object.keys(seen).sort(),
+    };
+  };
+
   window.__webbrainReady = true;
 })();

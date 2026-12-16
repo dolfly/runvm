@@ -2149,6 +2149,31 @@ func webbrainOps(a webbrainAction) ([]webbrainOp, error) {
 	}
 }
 
+// webbrainActionKind classifies a single action for the structural guard:
+// perceive reads the page and refreshes the baseline, act mutates it and must
+// be gated, and everything else (page, batch, delay) is neither.
+func webbrainActionKind(action string) string {
+	switch action {
+	case "tree", "interactive", "snapshot":
+		return "perceive"
+	case "click", "type", "press", "scroll", "check":
+		return "act"
+	default:
+		return "other"
+	}
+}
+
+// webbrainBatchHasAct reports whether a compiled batch carries at least one
+// control step, which is what the pre-batch structural guard protects.
+func webbrainBatchHasAct(steps []h5.WebbrainBatchStep) bool {
+	for _, st := range steps {
+		if st.Kind == "act" {
+			return true
+		}
+	}
+	return false
+}
+
 // webbrainTool drives a page through WebBrain's content scripts. One tool,
 // many actions: perception (page/tree/interactive/snapshot), control
 // (click/type/press/scroll/check), and batch (several steps in one page-side
@@ -2176,6 +2201,17 @@ func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error
 	if err != nil {
 		return nil, err
 	}
+
+	// Structural guard (DO-493): before a control action, verify the page
+	// still matches the last observed snapshot; after a perception read,
+	// record the new baseline.
+	kind := webbrainActionKind(a.Action)
+	if kind == "act" {
+		if err := h5.CheckWebbrainGuard(ctx, sess); err != nil {
+			return nil, err
+		}
+	}
+
 	timeout := time.Duration(*a.TimeoutMS) * time.Millisecond
 	var results []any
 	for _, op := range ops {
@@ -2185,6 +2221,13 @@ func (s *Set) webbrainTool(ctx context.Context, raw json.RawMessage) (any, error
 		}
 		results = append(results, res)
 	}
+
+	if kind == "perceive" {
+		// Best-effort baseline update: the read already succeeded, and a failed
+		// sample only leaves the previous baseline in place (fail-safe).
+		_ = h5.RecordWebbrainFingerprint(ctx, sess)
+	}
+
 	if len(results) == 1 {
 		return results[0], nil
 	}
@@ -2263,6 +2306,14 @@ func (s *Set) webbrainBatch(ctx context.Context, a webbrainAction) (any, error) 
 	if err != nil {
 		return nil, err
 	}
+	// Structural guard: a batch carrying control steps runs them against the
+	// last observed snapshot, so a stale ref that still resolves to a changed
+	// screen is refused before the whole batch eval is spent.
+	if webbrainBatchHasAct(compiled) {
+		if err := h5.CheckWebbrainGuard(ctx, sess); err != nil {
+			return nil, err
+		}
+	}
 	stopOnError := true
 	if a.StopOnError != nil {
 		stopOnError = *a.StopOnError
@@ -2275,7 +2326,16 @@ func (s *Set) webbrainBatch(ctx context.Context, a webbrainAction) (any, error) 
 	if a.TimeoutMS != nil && *a.TimeoutMS > 0 {
 		topTimeout = *a.TimeoutMS
 	}
-	return h5.WebbrainBatch(ctx, sess, compiled, stopOnError, snapshotAtEnd, time.Duration(topTimeout)*time.Millisecond)
+	out, err := h5.WebbrainBatch(ctx, sess, compiled, stopOnError, snapshotAtEnd, time.Duration(topTimeout)*time.Millisecond)
+	if err != nil {
+		return nil, err
+	}
+	if snapshotAtEnd {
+		// The trailing snapshot re-reads the page, so it refreshes the guard
+		// baseline for the actions that follow. Best-effort, as above.
+		_ = h5.RecordWebbrainFingerprint(ctx, sess)
+	}
+	return out, nil
 }
 
 func (s *Set) h5Session(id string) (*h5.Session, error) {
