@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"runtime"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"github.com/dolfly/runvm/internal/ios"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/persist"
+	"github.com/dolfly/runvm/internal/policy"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/session"
 )
@@ -59,6 +61,11 @@ type Set struct {
 	Persist *persist.Store
 	// PersistErr is why Persist is nil, when it is.
 	PersistErr error
+
+	// Policy is the approval/capability gate, when installed. runvm_status
+	// reports its current state so a deployment can confirm the conservative
+	// default is live.
+	Policy *policy.Engine
 
 	// persistMu serializes ledger snapshots: the ledger is a full snapshot, so
 	// the last write has to be the newest state. It also guards shuttingDown.
@@ -100,7 +107,9 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"on-disk state: which recorded sessions are restored (live again under the same id) and which are " +
 			"stale, with the reason and the arguments that would bring one back. A graceful shutdown keeps the " +
 			"last snapshot, so sessions that were open when the process stopped come back as stale entries " +
-			"instead of vanishing. Cheap: does not boot anything.",
+			"instead of vanishing. The \"policy\" section reports the approval/capability gate: whether it is " +
+			"enabled, the default decision, the three axis switches (shell/upload/credentials) and any config load " +
+			"error. Cheap: does not boot anything.",
 		InputSchema: object(nil),
 		Handler:     s.status,
 	})
@@ -116,6 +125,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 				map[string]any{"type": "string"}),
 		}),
 		Handler: s.closeAll,
+		Policy:  policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -129,6 +139,18 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"target": str("Optional relative path/name under runvm://files/ (default: the source file's base name)"),
 		}, "path"),
 		Handler: s.upload,
+		Policy:  policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisUpload},
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a struct {
+				Path   string `json:"path"`
+				Target string `json:"target"`
+			}
+			_ = json.Unmarshal(args, &a)
+			if a.Target != "" {
+				return policy.CallContext{Site: a.Target}
+			}
+			return policy.CallContext{Site: a.Path}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -142,6 +164,14 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"base64":  str("Base64-encoded binary content to store (mutually exclusive with content)"),
 		}, "target"),
 		Handler: s.write,
+		Policy:  policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisUpload},
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a struct {
+				Target string `json:"target"`
+			}
+			_ = json.Unmarshal(args, &a)
+			return policy.CallContext{Site: a.Target}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -159,6 +189,12 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"max_uses": num("Recycle an engine after this many calls (default 0: never)"),
 		}, "so"),
 		Handler: s.androidOpen,
+		Policy:  policy.Meta{Action: policy.ActionInstallApp, Axes: policy.AxisShell},
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a AndroidOpenArgs
+			_ = json.Unmarshal(args, &a)
+			return policy.CallContext{Site: a.SO}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -178,6 +214,12 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"max_uses": num("Recycle an engine after this many calls (default 0: never)"),
 		}, "dylib"),
 		Handler: s.iosOpen,
+		Policy:  policy.Meta{Action: policy.ActionInstallApp, Axes: policy.AxisShell},
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a iosOpenArgs
+			_ = json.Unmarshal(args, &a)
+			return policy.CallContext{Site: a.path()}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -222,6 +264,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			}),
 		}, "session", "symbol"),
 		Handler: s.iosCall,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -229,6 +272,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Description: "Tear down an iOS session and free its engines.",
 		InputSchema: object(map[string]any{"session": str("Session id from ios_open")}, "session"),
 		Handler:     s.iosClose,
+		Policy:      policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -253,6 +297,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"returns": num("Constant the stub returns"),
 		}, "session", "symbol", "returns"),
 		Handler: s.androidHook,
+		Policy:  policy.Meta{Action: policy.ActionChangeSetting, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -268,6 +313,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 				"type": []string{"string", "number", "boolean", "null"}},
 		}, "session", "class", "method"),
 		Handler: s.androidJavaStub,
+		Policy:  policy.Meta{Action: policy.ActionChangeSetting, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -289,6 +335,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			}),
 		}, "session", "symbol"),
 		Handler: s.androidCall,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -296,6 +343,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Description: "Tear down an android session and free its emulator.",
 		InputSchema: object(map[string]any{"session": str("Session id from android_open")}, "session"),
 		Handler:     s.androidClose,
+		Policy:      policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -317,6 +365,21 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"height":    num("View height in points (default 800 when visible)"),
 		}, "target"),
 		Handler: s.h5Open,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a struct {
+				Target    string `json:"target"`
+				Ephemeral *bool  `json:"ephemeral"`
+			}
+			_ = json.Unmarshal(args, &a)
+			cc := policy.CallContext{Site: policySite(a.Target)}
+			// Credentials apply only to a persistent page (ephemeral:false): a
+			// profile named with ephemeral true is ignored by h5_open.
+			if a.Ephemeral != nil && !*a.Ephemeral {
+				cc.Axes |= policy.AxisCredentials
+			}
+			return cc
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -329,6 +392,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"timeout_ms": num("How long to wait for the result (default 30000)"),
 		}, "session", "js"),
 		Handler: s.h5Eval,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -353,6 +417,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"timeout_ms": num("How long to wait (default 10000)"),
 		}, "session"),
 		Handler: s.h5WaitFor,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -366,6 +431,16 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"path":    str("Optional file path to also write the PNG to"),
 		}, "session"),
 		Handler: s.h5Screenshot,
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(args, &a)
+			if a.Path == "" {
+				return policy.CallContext{}
+			}
+			return policy.CallContext{Axes: policy.AxisUpload, Site: a.Path}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -380,6 +455,16 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"path":    str("Where to write the PDF (default: <target-slug>.pdf in the working directory)"),
 		}, "session"),
 		Handler: s.h5PDF,
+		PolicyContext: func(args json.RawMessage) policy.CallContext {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(args, &a)
+			if a.Path == "" {
+				return policy.CallContext{}
+			}
+			return policy.CallContext{Axes: policy.AxisUpload, Site: a.Path}
+		},
 	})
 
 	srv.Add(mcp.Tool{
@@ -387,6 +472,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Description: "Close a page session and stop its host process.",
 		InputSchema: object(map[string]any{"session": str("Session id from h5_open")}, "session"),
 		Handler:     s.h5Close,
+		Policy:      policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisShell},
 	})
 
 	srv.Add(mcp.Tool{
@@ -454,6 +540,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"snapshot_at_end": boolean("For batch: append a snapshot (page + compact tree) after the steps (default false)"),
 		}, "session", "action"),
 		Handler: s.webbrainTool,
+		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
 	s.registerCatalog(srv)
@@ -1029,7 +1116,37 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 		},
 		"reclaimed":   s.reclaimedSnapshot(),
 		"persistence": s.persistenceStatus(),
+		"policy":      s.policyStatus(),
 	}, nil
+}
+
+// policyStatus reports the approval/capability gate's current state, so a
+// deployment can confirm the conservative default is live and see the switches
+// a call is judged against. It is omitted (null) when no gate is installed.
+func (s *Set) policyStatus() map[string]any {
+	if s.Policy == nil {
+		return nil
+	}
+	cfg := s.Policy.Config()
+	out := map[string]any{
+		"enabled": true,
+		"file":    s.Policy.Path(),
+		"default": cfg.Default,
+		"axes": map[string]any{
+			"shell":       cfg.AllowShell,
+			"upload":      cfg.AllowUpload,
+			"credentials": cfg.AllowCredentials,
+		},
+		"rules_count":  len(cfg.Rules),
+		"grants_count": len(cfg.Grants),
+	}
+	if s.Policy.Path() == "" {
+		out["file"] = "env defaults only"
+	}
+	if err := s.Policy.LoadError(); err != nil {
+		out["load_error"] = err.Error()
+	}
+	return out
 }
 
 // upload implements the runvm_upload tool: copy a local file into the writable
@@ -2420,6 +2537,20 @@ func preview[T any](in []T, n int) []T {
 		return in
 	}
 	return in[:n]
+}
+
+// policySite maps an h5_open target to the site a policy rule or grant matches
+// on: the host of a URL, or the raw target for a file path / opaque target.
+// about:blank and empty targets have no site.
+func policySite(target string) string {
+	target = strings.TrimSpace(target)
+	if target == "" || target == "about:blank" {
+		return ""
+	}
+	if u, err := url.Parse(target); err == nil && u.Host != "" {
+		return strings.ToLower(u.Host)
+	}
+	return target
 }
 
 // JSON Schema helpers. Hand-written so the schemas stay readable and the

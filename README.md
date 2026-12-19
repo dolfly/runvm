@@ -293,6 +293,12 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD=$(openssl rand -hex 16) ./bin/ru
 | `RUNVM_H5_PERSIST` | `ephemeral:false` 且未给 `profile` 时的默认 profile(`1`/`true` 用 `default`,也可写名字;默认关) |
 | `RUNVM_CONSOLE_USER` | 控制台登录用户名(默认 `admin`) |
 | `RUNVM_CONSOLE_PASSWORD` | 控制台登录密码;未设置时启动生成随机密码打到 stderr,**无内置默认密码** |
+| `RUNVM_POLICY_FILE` | 审批/能力门配置文件(JSON/YAML),热加载;未设置时用 env 默认值 |
+| `RUNVM_POLICY_ENV` | grant 的环境维度标识(默认 `default`) |
+| `RUNVM_POLICY_DEFAULT` | 无规则命中时的默认档 `allow`/`ask`/`deny`(默认 `ask`) |
+| `RUNVM_POLICY_ALLOW_SHELL` | 能力门 shell 轴开关(默认 on) |
+| `RUNVM_POLICY_ALLOW_UPLOAD` | 能力门 upload 轴开关(默认 on) |
+| `RUNVM_POLICY_ALLOW_CREDENTIALS` | 能力门 credentials 轴开关(默认 off) |
 
 ## 限制,以及它**不是**什么
 
