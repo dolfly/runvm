@@ -5,6 +5,7 @@ go 1.27.3
 require (
 	github.com/isesword/golem v0.2.1
 	golang.org/x/sys v0.48.0
+	gopkg.in/yaml.v3 v3.0.1
 	tractor.dev/webframe v0.0.0-20261030030822-25c24cb61aad
 )
 

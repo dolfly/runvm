@@ -67,5 +67,6 @@ layout: page
 - [快速开始](getting-started.md) —— 三种安装方式、接到 MCP 客户端
 - [工具参考](tools.md) —— 24 个工具、5 个资源、3 个提示词
 - [技术架构](architecture.md) —— 进程模型、两个 fork、失败语义
+- [审批与能力门](policy.md) —— 五档判定表、四类动作、三轴开关、Grant
 - [运行与运维](operations.md) —— 环境变量、会话治理、远程访问
 - [现状与缺口](roadmap.md) —— 还有什么没做，为什么

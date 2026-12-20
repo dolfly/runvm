@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -33,6 +34,7 @@ import (
 	"github.com/dolfly/runvm/internal/h5"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/persist"
+	"github.com/dolfly/runvm/internal/policy"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/tools"
 )
@@ -88,6 +90,7 @@ func serve() {
 	defer stop()
 
 	server, set := tools.New(version, limitsFromEnv())
+	attachPolicy(server, set, stdioAgentID())
 	res, err := resourcesFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "runvm:", err)
@@ -136,6 +139,7 @@ func serveHTTP(args []string) {
 	defer stop()
 
 	server, set := tools.New(version, limitsFromEnv())
+	attachPolicy(server, set, httpAgentID(*token))
 	res, err := resourcesFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "runvm:", err)
@@ -269,6 +273,50 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// attachPolicy installs the approval/capability gate on a freshly built server
+// and set. agent is the connection-level minimal identity: a stdio process
+// instance, or an HTTP token-derived id. A policy file that is set but invalid
+// is fatal, because a misconfigured policy must not silently run the server on
+// the wrong posture.
+func attachPolicy(server *mcp.Server, set *tools.Set, agent string) {
+	e := policyFromEnv()
+	set.Policy = e
+	set.PolicyAgent = agent
+	set.PolicyEnv = envOr("RUNVM_POLICY_ENV", policy.DefaultEnv)
+	server.SetPolicy(e, agent, set.PolicyEnv)
+}
+
+// policyFromEnv builds the gate: the policy file when RUNVM_POLICY_FILE is set,
+// otherwise the environment defaults (dangerous actions ask, shell/upload on,
+// credentials off).
+func policyFromEnv() *policy.Engine {
+	path := os.Getenv("RUNVM_POLICY_FILE")
+	if path == "" {
+		return policy.NewDefaultEngine()
+	}
+	e, err := policy.NewEngine(path)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "runvm: policy: %v\n", err)
+		os.Exit(1)
+	}
+	return e
+}
+
+// stdioAgentID is the connection-level identity of a stdio server: one process
+// instance is one connection, so the process is the agent.
+func stdioAgentID() string { return "stdio:" + randomHex(8) }
+
+// httpAgentID derives the connection-level identity of an HTTP server from its
+// bearer token, so distinct tokens map to distinct agents without ever storing
+// the token itself. A tokenless loopback-only server shares one anonymous id.
+func httpAgentID(token string) string {
+	if token == "" {
+		return "http:anonymous"
+	}
+	sum := sha256.Sum256([]byte(token))
+	return "http:" + hex.EncodeToString(sum[:6])
+}
+
 // openPersistence attaches the on-disk state (session ledger + browser
 // profiles) to the set. A failure is not fatal — the server still serves, and
 // runvm_status reports why persistence is off — because a read-only data
@@ -313,6 +361,12 @@ environment:
   RUNVM_RESOURCES_MAX_SIZE  per-file upload/write cap, e.g. 64MiB (default 64MiB)
   RUNVM_DATA_DIR   session ledger + browser profiles (default /work/runvm, else <config>/runvm)
   RUNVM_H5_PERSIST turn on a default browser profile for ephemeral:false opens (default off)
+  RUNVM_POLICY_FILE   approval/capability policy file (JSON/YAML); hot-reloaded
+  RUNVM_POLICY_ENV    environment identity for grants (default "default")
+  RUNVM_POLICY_DEFAULT  default decision for dangerous actions: allow|ask|deny (default ask)
+  RUNVM_POLICY_ALLOW_SHELL       allow the shell axis (default on)
+  RUNVM_POLICY_ALLOW_UPLOAD      allow the upload axis (default on)
+  RUNVM_POLICY_ALLOW_CREDENTIALS allow the credentials axis (default off)
 
 The server speaks JSON-RPC 2.0 over stdio. Point an MCP client at the binary:
 

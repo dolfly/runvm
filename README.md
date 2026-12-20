@@ -293,9 +293,16 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD=$(openssl rand -hex 16) ./bin/ru
 | `RUNVM_H5_PERSIST` | `ephemeral:false` 且未给 `profile` 时的默认 profile(`1`/`true` 用 `default`,也可写名字;默认关) |
 | `RUNVM_CONSOLE_USER` | 控制台登录用户名(默认 `admin`) |
 | `RUNVM_CONSOLE_PASSWORD` | 控制台登录密码;未设置时启动生成随机密码打到 stderr,**无内置默认密码** |
+| `RUNVM_POLICY_FILE` | 审批/能力门配置文件(JSON/YAML),热加载;未设置时用 env 默认值 |
+| `RUNVM_POLICY_ENV` | grant 的环境维度标识(默认 `default`) |
+| `RUNVM_POLICY_DEFAULT` | 无规则命中时的默认档 `allow`/`ask`/`deny`(默认 `ask`) |
+| `RUNVM_POLICY_ALLOW_SHELL` | 能力门 shell 轴开关(默认 on) |
+| `RUNVM_POLICY_ALLOW_UPLOAD` | 能力门 upload 轴开关(默认 on) |
+| `RUNVM_POLICY_ALLOW_CREDENTIALS` | 能力门 credentials 轴开关(默认 off) |
 
 ## 限制,以及它**不是**什么
 
+- **危险动作默认要批准**:升级后四类危险动作(装/开、提交/删除、改设置、写文件)在未配策略时默认返回 `approval_pending` 等批准,不再直接执行。既有自动化的迁移与放行见 [审批与能力门](docs/policy.md#升级影响与迁移)。
 - **不是安全沙箱**。加载的 `.so` 在你的进程里被模拟执行,页面在真实 WebKit 里运行。只跑你信任的代码。
 - **`webbrain` 的 `ref_id` 是页面快照的坐标，不是跨页句柄**：它只在最近一次 `tree`/`interactive`/`snapshot` 读取的那次页面快照下有效，页面导航、`EnsureWebbrain` 重新注入或元素被替换/销毁后即失效，必须重读。每次树读取还递增一个 ref epoch，旧 epoch 的 ref 一律拒（`stale_epoch`）。
 - **webbrain 的面向 `ref_id` 动作先过可操作性判定**：被遮挡报 `occluded` 不硬点、屏外先滚动再点滚不动才失败（`out_of_viewport`）、`display:none`/`visibility:hidden`/尺寸 0/`opacity:0` 报 `not_actionable`，文本匹配前做全半角 + 空白归一化。规则表与 fixture 门见 [webbrain 契约](docs/webbrain-contract.md)。

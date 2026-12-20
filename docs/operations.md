@@ -36,6 +36,12 @@ layout: page
 | `RUNVM_RESOURCES_MAX_SIZE` | `64MiB` | 单个上传/写入上限 |
 | `RUNVM_DATA_DIR` | `/work/runvm`，容器外 `<用户配置目录>/runvm` | 会话台账 + 浏览器 profile 根目录（0700，不存在自动建） |
 | `RUNVM_H5_PERSIST` | 空（关） | `ephemeral:false` 且未给 `profile` 时的默认 profile：`1`/`true` 用 `default`，也可直接写名字 |
+| `RUNVM_POLICY_FILE` | 空（关） | 审批/能力门配置文件（JSON/YAML），热加载；未设置时用 env 默认值 |
+| `RUNVM_POLICY_ENV` | `default` | grant 的环境维度标识 |
+| `RUNVM_POLICY_DEFAULT` | `ask` | 无规则命中时的默认档：`allow` / `ask` / `deny` |
+| `RUNVM_POLICY_ALLOW_SHELL` | on | 能力门 shell 轴开关 |
+| `RUNVM_POLICY_ALLOW_UPLOAD` | on | 能力门 upload 轴开关 |
+| `RUNVM_POLICY_ALLOW_CREDENTIALS` | off | 能力门 credentials 轴开关 |
 
 ## 会话治理
 

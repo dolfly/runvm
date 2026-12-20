@@ -11,6 +11,8 @@ import (
 	"io"
 	"sync"
 	"time"
+
+	"github.com/dolfly/runvm/internal/policy"
 )
 
 // maxInFlight bounds concurrent requests. A model that fires fifty tool calls
@@ -33,6 +35,14 @@ type Tool struct {
 	Description string
 	InputSchema any
 	Handler     Handler
+
+	// Policy declares the tool's static policy metadata: its dangerous-action
+	// category and the capability axes it needs. The zero value is a safe,
+	// read-only tool that needs no capability axis.
+	Policy policy.Meta
+	// PolicyContext derives the per-call site and risk-context fields from
+	// the arguments. Nil means the call carries no site or context.
+	PolicyContext func(args json.RawMessage) policy.CallContext
 }
 
 // Server is a tool-only MCP server over a stream pair.
@@ -53,6 +63,13 @@ type Server struct {
 	resourceListers []func() []Resource
 	promptMu        sync.Mutex
 	prompts         []Prompt
+
+	// policy is the optional approval/capability gate. It is nil until
+	// SetPolicy is called, in which case every tools/call is judged before the
+	// handler runs.
+	policy      *policy.Engine
+	policyAgent string
+	policyEnv   string
 }
 
 // NewServer creates an empty server. Tools are added before Serve.
@@ -77,6 +94,16 @@ func (s *Server) Tools() []*Tool {
 		out = append(out, s.tools[n])
 	}
 	return out
+}
+
+// SetPolicy installs the approval/capability gate and the connection identity
+// it evaluates calls against. agent is the connection-level minimal identity
+// (a stdio process instance, or an HTTP token-derived id); env names the
+// environment. Both feed the grant scope and the approval binding.
+func (s *Server) SetPolicy(e *policy.Engine, agent, env string) {
+	s.policy = e
+	s.policyAgent = agent
+	s.policyEnv = env
 }
 
 // Call dispatches one JSON-RPC message in-process and returns its response
@@ -266,6 +293,11 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *RP
 	var p struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
+		// _policy is the runvm extension that carries a one-time approval id
+		// on the re-send of a previously asked call.
+		Policy *struct {
+			ApprovalID string `json:"approval_id"`
+		} `json:"_policy"`
 	}
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, rpcErrorf(CodeInvalidParams, "tools/call params: %v", err)
@@ -276,6 +308,22 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *RP
 	}
 	if len(p.Arguments) == 0 {
 		p.Arguments = json.RawMessage("{}")
+	}
+	approvalID := ""
+	if p.Policy != nil {
+		approvalID = p.Policy.ApprovalID
+	}
+
+	// The approval/capability gate runs before the handler and is the only
+	// place a call can be admitted, asked, denied or judged stale. The
+	// handler itself has no path to approve anything.
+	if out, gated := s.policyCheck(tool, p.Name, p.Arguments, approvalID); gated {
+		switch out.Decision {
+		case policy.DecisionAllow, policy.DecisionGrant:
+			// admitted: fall through to the handler
+		default:
+			return policyResult(out), nil
+		}
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, DefaultToolTimeout)
@@ -299,6 +347,59 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *RP
 		return callResult{Content: content}, nil
 	}
 	return callResult{Content: []any{textContent{Type: "text", Text: toJSON(value)}}}, nil
+}
+
+// policyCheck judges one call against the installed gate. It returns
+// gated=false when no engine is installed, in which case the call proceeds
+// unjudged (the historical, policy-free behaviour).
+func (s *Server) policyCheck(tool *Tool, name string, args json.RawMessage, approvalID string) (policy.Outcome, bool) {
+	e := s.policy
+	if e == nil {
+		return policy.Outcome{}, false
+	}
+	call := policy.Call{
+		Agent:      s.policyAgent,
+		Env:        s.policyEnv,
+		Tool:       name,
+		Action:     tool.Policy.Action,
+		Axes:       tool.Policy.Axes,
+		Params:     args,
+		ApprovalID: approvalID,
+	}
+	if tool.PolicyContext != nil {
+		cc := tool.PolicyContext(args)
+		call.Axes |= cc.Axes
+		call.Site = cc.Site
+		call.Amount = cc.Amount
+		call.NewTab = cc.NewTab
+		call.Download = cc.Download
+	}
+	return e.Check(call), true
+}
+
+// policyResult renders a non-admitting decision as a tool result: ask is a
+// normal result the caller relays to a user, deny and stale are errors (the
+// action did not run).
+func policyResult(out policy.Outcome) callResult {
+	switch out.Decision {
+	case policy.DecisionAsk:
+		return callResult{Content: []any{textContent{Type: "text", Text: toJSON(map[string]any{
+			"approval_pending": true,
+			"approval_id":      out.ApprovalID,
+			"reason":           out.Reason,
+		})}}}
+	case policy.DecisionStale:
+		return callResult{IsError: true, Content: []any{textContent{Type: "text", Text: toJSON(map[string]any{
+			"stale":       true,
+			"approval_id": out.ApprovalID,
+			"reason":      out.Reason,
+		})}}}
+	default: // deny, and any future non-admitting tier
+		return callResult{IsError: true, Content: []any{textContent{Type: "text", Text: toJSON(map[string]any{
+			"denied": true,
+			"reason": out.Reason,
+		})}}}
+	}
 }
 
 // toJSON renders a tool result. Strings pass through unchanged so a JS

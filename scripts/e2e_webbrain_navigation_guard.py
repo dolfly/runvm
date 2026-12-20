@@ -32,6 +32,13 @@ import tempfile
 import time
 
 BIN = os.environ.get("RUNVM_BIN", "./bin/runvm")
+
+# DO-495: these suites drive the core tool surface, not the approval gate, so
+# they spawn runvm with a permissive policy. Production keeps the conservative
+# default (ask); this only loosens the test harness's own subprocess, and an
+# explicit value from the caller's environment still wins.
+os.environ.setdefault("RUNVM_POLICY_DEFAULT", "allow")
+os.environ.setdefault("RUNVM_POLICY_ALLOW_CREDENTIALS", "true")
 FAILED = []
 
 PAGE_A = """<!doctype html>
