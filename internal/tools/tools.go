@@ -66,6 +66,11 @@ type Set struct {
 	// reports its current state so a deployment can confirm the conservative
 	// default is live.
 	Policy *policy.Engine
+	// PolicyAgent / PolicyEnv are the connection identity the gate evaluates
+	// calls against, surfaced in runvm_status so an operator knows what to put
+	// in a grant's agent/env fields.
+	PolicyAgent string
+	PolicyEnv   string
 
 	// persistMu serializes ledger snapshots: the ledger is a full snapshot, so
 	// the last write has to be the newest state. It also guards shuttingDown.
@@ -108,8 +113,8 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"stale, with the reason and the arguments that would bring one back. A graceful shutdown keeps the " +
 			"last snapshot, so sessions that were open when the process stopped come back as stale entries " +
 			"instead of vanishing. The \"policy\" section reports the approval/capability gate: whether it is " +
-			"enabled, the default decision, the three axis switches (shell/upload/credentials) and any config load " +
-			"error. Cheap: does not boot anything.",
+			"enabled, the connection agent/env identity (what to put in a grant), the default decision, the three " +
+			"axis switches (shell/upload/credentials) and any config load error. Cheap: does not boot anything.",
 		InputSchema: object(nil),
 		Handler:     s.status,
 	})
@@ -1132,6 +1137,8 @@ func (s *Set) policyStatus() map[string]any {
 		"enabled": true,
 		"file":    s.Policy.Path(),
 		"default": cfg.Default,
+		"agent":   s.PolicyAgent,
+		"env":     s.PolicyEnv,
 		"axes": map[string]any{
 			"shell":       cfg.AllowShell,
 			"upload":      cfg.AllowUpload,

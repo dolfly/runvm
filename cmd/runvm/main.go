@@ -281,7 +281,9 @@ func randomHex(n int) string {
 func attachPolicy(server *mcp.Server, set *tools.Set, agent string) {
 	e := policyFromEnv()
 	set.Policy = e
-	server.SetPolicy(e, agent, envOr("RUNVM_POLICY_ENV", policy.DefaultEnv))
+	set.PolicyAgent = agent
+	set.PolicyEnv = envOr("RUNVM_POLICY_ENV", policy.DefaultEnv)
+	server.SetPolicy(e, agent, set.PolicyEnv)
 }
 
 // policyFromEnv builds the gate: the policy file when RUNVM_POLICY_FILE is set,

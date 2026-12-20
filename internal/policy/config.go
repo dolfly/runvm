@@ -36,6 +36,9 @@ type Rule struct {
 	Context *RuleContext `json:"context,omitempty" yaml:"context,omitempty"`
 	// Decision is one of allow / ask / deny.
 	Decision Decision `json:"decision" yaml:"decision"`
+	// Reason, when set, is the explanation returned to the caller on deny
+	// (and on ask). Empty means the engine uses a default wording.
+	Reason string `json:"reason,omitempty" yaml:"reason,omitempty"`
 }
 
 // RuleContext constrains a rule to a context band. A nil field is unset and

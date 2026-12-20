@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -161,37 +162,64 @@ func (e *Engine) Check(call Call) Outcome {
 		return e.checkApproval(call)
 	}
 
-	// 3. Explicit rules, first match wins.
-	if d, ok := evalRules(cfg, call); ok {
-		return Outcome{Decision: d}
+	// 3. A safe action is always allowed: it has no dangerous-action category,
+	// so no rule or grant can name it.
+	if call.Action == ActionNone {
+		return Outcome{Decision: DecisionAllow}
 	}
 
-	// 4. No rule matched: the default applies. A standing grant may upgrade a
+	// 4. Explicit rules, first match wins. An ask here goes through the same
+	// mint-approval flow as the default ask, so a rule-level ask is approvable.
+	if r, ok := matchRule(cfg, call); ok {
+		return e.decide(call, r.Decision, r.Reason)
+	}
+
+	// 5. No rule matched: the default applies. A standing grant may upgrade a
 	// default ask for its exact agent×env×site×action scope only.
-	if d, ok := evalDefaultAndGrants(cfg, call); ok {
-		return Outcome{Decision: d}
+	if grantMatches(cfg.Grants, call) && cfg.Default == DecisionAsk {
+		return Outcome{Decision: DecisionGrant, Reason: "standing grant"}
 	}
+	return e.decide(call, cfg.Default, "")
+}
 
-	// Default is ask: mint a one-time approval and return the structured ask.
-	id := randomID(16)
-	e.approvals.put(approval{
-		id:          id,
-		agent:       call.Agent,
-		env:         call.Env,
-		tool:        call.Tool,
-		site:        call.Site,
-		fingerprint: fingerprint(call),
-		createdAt:   time.Now(),
-	})
-	return Outcome{Decision: DecisionAsk, ApprovalID: id, Reason: "approval required"}
+// decide turns a rule/default decision into an outcome, minting an approval
+// when the decision is ask.
+func (e *Engine) decide(call Call, d Decision, reason string) Outcome {
+	switch d {
+	case DecisionAllow:
+		return Outcome{Decision: DecisionAllow}
+	case DecisionDeny:
+		if reason == "" {
+			reason = fmt.Sprintf("denied by policy: %s", call.Action)
+		}
+		return Outcome{Decision: DecisionDeny, Reason: reason}
+	default: // ask
+		id := randomID(16)
+		e.approvals.put(approval{
+			id:          id,
+			agent:       call.Agent,
+			env:         call.Env,
+			tool:        call.Tool,
+			site:        call.Site,
+			fingerprint: fingerprint(call),
+			createdAt:   time.Now(),
+		})
+		if reason == "" {
+			reason = "approval required"
+		}
+		return Outcome{Decision: DecisionAsk, ApprovalID: id, Reason: reason}
+	}
 }
 
 // checkApproval validates and consumes a re-send. A mismatch between what was
 // approved and what is now being asked returns stale and the action must not
-// run.
+// run; an expired or unknown id is refused.
 func (e *Engine) checkApproval(call Call) Outcome {
-	a, ok := e.approvals.take(call.ApprovalID)
-	if !ok {
+	a, status := e.approvals.take(call.ApprovalID)
+	switch status {
+	case takeExpired:
+		return Outcome{Decision: DecisionDeny, Reason: "approval expired; ask again"}
+	case takeNotFound:
 		return Outcome{Decision: DecisionDeny, Reason: "approval not found or already used (single-use)"}
 	}
 	if a.agent != call.Agent || a.env != call.Env || a.tool != call.Tool || a.site != call.Site || a.fingerprint != fingerprint(call) {
@@ -213,13 +241,8 @@ func axisDenied(cfg Config, axes Axis) (string, bool) {
 	return "", false
 }
 
-// evalRules returns the first matching rule's decision. A dangerous action
-// category is required for a rule to apply at all; safe actions fall straight
-// through to allow.
-func evalRules(cfg Config, call Call) (Decision, bool) {
-	if call.Action == ActionNone {
-		return DecisionAllow, true // not a dangerous action: allow
-	}
+// matchRule returns the first rule whose action, site and context all match.
+func matchRule(cfg Config, call Call) (Rule, bool) {
 	for _, r := range cfg.Rules {
 		if r.Action != call.Action {
 			continue
@@ -230,30 +253,9 @@ func evalRules(cfg Config, call Call) (Decision, bool) {
 		if !contextMatches(r.Context, call) {
 			continue
 		}
-		return r.Decision, true
+		return r, true
 	}
-	return "", false
-}
-
-// evalDefaultAndGrants applies the default decision and any matching standing
-// grant. It returns ok=true when it produced a definitive result; ok=false
-// means the caller must mint an ask.
-func evalDefaultAndGrants(cfg Config, call Call) (Decision, bool) {
-	// A safe action with no rule match is always allowed.
-	if call.Action == ActionNone {
-		return DecisionAllow, true
-	}
-	switch cfg.Default {
-	case DecisionDeny:
-		return DecisionDeny, true
-	case DecisionAllow:
-		return DecisionAllow, true
-	default: // ask
-	}
-	if grantMatches(cfg.Grants, call) {
-		return DecisionGrant, true
-	}
-	return "", false
+	return Rule{}, false
 }
 
 // grantMatches reports whether a standing grant covers the call. All four

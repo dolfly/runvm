@@ -39,6 +39,15 @@ runvm 在 `tools/call` 入口加了两道门，给**危险动作**上审批、�
 
 纯执行类工具（`android_call` / `ios_call` / `h5_eval` / `h5_wait_for` / `webbrain` / `h5_open`）不属于这四类，由**能力门**的 `shell` 轴把关；只读工具（`runvm_status`、`*_symbols`、`h5_console` 等）既无动作类别也无轴，直接放行。
 
+**站点语义**：`site` 的含义随工具而定，写规则 / grant 时别混：
+
+| 工具 | `site` 取值 |
+|---|---|
+| `h5_open` | `target` 解析出的**域名 host**（小写；非 URL 目标用原字符串，`about:blank` 无站点） |
+| `runvm_write` / `runvm_upload` | **目标文件路径**（`target` / `path`），不是域名 |
+| `android_open` / `ios_open` | 加载的**库文件路径**（`so` / `dylib`） |
+| 其余会话类工具 | 无站点（参数里只有 session id，站点需从会话推导，引擎不跨会话查） |
+
 ## ask 通道
 
 `ask` 以结构化结果返回，不动 console：
@@ -79,6 +88,7 @@ rules:                  # 先命中先得，按序求值
   - action: payment
     context: {amount_gt: 100}
     decision: deny
+    reason: "单笔金额超限需人工复核"
   - action: change_setting
     site: "*.evil.example"
     decision: deny
@@ -90,7 +100,7 @@ grants:                 # 授权键，四元全匹配
     action: commit
 ```
 
-规则字段：`action`（必填，四类之一）、`site`（站点 glob，如 `*.example.com`；空 = 任意站点）、`context`（可选约束：`amount_gt` / `amount_gte` / `new_tab` / `download`）、`decision`（`allow` / `ask` / `deny`）。`stale` 与 `grant` 是运行时结果，不能写进规则。
+规则字段：`action`（必填，四类之一）、`site`（站点 glob，如 `*.example.com`；空 = 任意站点）、`context`（可选约束：`amount_gt` / `amount_gte` / `new_tab` / `download`）、`decision`（`allow` / `ask` / `deny`）、`reason`（可选，`deny` / `ask` 时返回给调用方的解释文案；留空用默认文案）。`stale` 与 `grant` 是运行时结果，不能写进规则。
 
 环境变量兜底：`RUNVM_POLICY_DEFAULT`（默认 `ask`）、`RUNVM_POLICY_ALLOW_SHELL`（默认 on）、`RUNVM_POLICY_ALLOW_UPLOAD`（默认 on）、`RUNVM_POLICY_ALLOW_CREDENTIALS`（默认 off）、`RUNVM_POLICY_ENV`（环境标识，默认 `default`）。
 
@@ -105,11 +115,32 @@ grants:                 # 授权键，四元全匹配
   "enabled": true,
   "file": "/etc/runvm/policy.yaml",
   "default": "ask",
+  "agent": "stdio:3d76fc1a13666502",
+  "env": "dev",
   "axes": {"shell": true, "upload": true, "credentials": false},
   "rules_count": 3,
   "grants_count": 1
 }
 ```
+
+`agent` / `env` 就是写 grant 时该填的连接标识与环境（stdio 每次启动随机、HTTP 由 token 派生），部署后先 `runvm_status` 抄下来再写 grant。
+
+## 升级影响与迁移
+
+门**默认开启**（未设 `RUNVM_POLICY_FILE` 时用 env 默认值兜底，`default=ask`），所以升级后所有危险动作（四类动作名单里的工具调用）会从「直接执行」变成「返回 `approval_pending` 等批准」。既有自动化若不做处理会立即断裂。迁移方式二选一：
+
+1. **自动化测试环境（CI / 本机 e2e）**：注入宽松测试策略——`RUNVM_POLICY_DEFAULT=allow`（以及用到持久 profile 时 `RUNVM_POLICY_ALLOW_CREDENTIALS=true`）。这只放宽测试子进程，生产默认 ask 不变。仓库自带 e2e 脚本已内置此注入。
+2. **生产长期放行**：对需要「总是允许」的特定 agent×环境×站点×动作写 grant（先 `runvm_status` 抄下 `agent`/`env`）；需要更细粒度时写规则（allow/ask/deny + site/context/reason）。
+
+被拦的现有调用、逐条对应：
+
+| 现有调用 | 类别 | 默认（升级后） | 迁移 |
+|---|---|---|---|
+| `android_open` / `ios_open` | `install_app` | ask | grant / 规则 / 处理 ask |
+| `runvm_write` / `runvm_upload` | `commit` | ask | 同上 |
+| `runvm_close_all` / `android_close` / `ios_close` / `h5_close` | `commit` | ask | 同上 |
+| `android_hook` / `android_java_stub` | `change_setting` | ask | 同上 |
+| `h5_open`（`ephemeral:false` 持久页） | — | credentials 轴默认 off → deny | `RUNVM_POLICY_ALLOW_CREDENTIALS=true` 或规则 |
 
 ## 决策与执行分离
 

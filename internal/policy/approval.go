@@ -33,6 +33,20 @@ type approvalStore struct {
 // maxApprovals bounds outstanding approvals before eviction.
 const maxApprovals = 1024
 
+// approvalTTL is how long a minted approval stays valid. A pending
+// "single-use" authorization must not sit around forever: past the TTL the
+// re-send is refused and the caller has to ask again.
+const approvalTTL = 5 * time.Minute
+
+// takeStatus is the result of taking an approval.
+type takeStatus int
+
+const (
+	takeOK takeStatus = iota
+	takeNotFound
+	takeExpired
+)
+
 func newApprovalStore() *approvalStore {
 	return &approvalStore{byID: make(map[string]approval)}
 }
@@ -50,17 +64,21 @@ func (s *approvalStore) put(a approval) {
 	}
 }
 
-// take consumes an approval exactly once, returning it. The second take of the
-// same id reports ok=false, so a replay cannot pass.
-func (s *approvalStore) take(id string) (approval, bool) {
+// take consumes an approval exactly once, returning it and its status. The
+// second take of the same id reports takeNotFound, so a replay cannot pass; an
+// approval past its TTL reports takeExpired.
+func (s *approvalStore) take(id string) (approval, takeStatus) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a, ok := s.byID[id]
 	if !ok {
-		return approval{}, false
+		return approval{}, takeNotFound
 	}
 	delete(s.byID, id)
-	return a, true
+	if time.Since(a.createdAt) > approvalTTL {
+		return a, takeExpired
+	}
+	return a, takeOK
 }
 
 // len reports the number of outstanding approvals (for tests and status).

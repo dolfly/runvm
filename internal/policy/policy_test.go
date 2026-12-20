@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // engineFromConfig writes cfgText to a temp file and builds an engine over it.
@@ -155,6 +156,83 @@ rules:
 	got := e.Check(Call{Agent: "a", Env: "dev", Tool: "runvm_status", Action: ActionNone})
 	if got.Decision != DecisionAllow {
 		t.Errorf("safe action = %s, want allow", got.Decision)
+	}
+}
+
+// TestRuleLevelAskIsApprovable checks that a rule-level ask mints an approval
+// id like the default ask, so it can be approved by a re-send.
+func TestRuleLevelAskIsApprovable(t *testing.T) {
+	e := engineFromConfig(t, `
+default: ask
+rules:
+  - action: install_app
+    site: "grey.example"
+    decision: ask
+    reason: "manual review for grey sites"
+`)
+	call := callFor(ActionInstallApp, "grey.example")
+	first := e.Check(call)
+	if first.Decision != DecisionAsk || first.ApprovalID == "" {
+		t.Fatalf("rule-level ask = %+v, want ask with approval_id", first)
+	}
+	if first.Reason != "manual review for grey sites" {
+		t.Errorf("ask reason = %q, want the rule's reason", first.Reason)
+	}
+	// The re-send must be approvable.
+	call.ApprovalID = first.ApprovalID
+	if got := e.Check(call).Decision; got != DecisionAllow {
+		t.Errorf("rule-level ask re-send = %s, want allow", got)
+	}
+}
+
+// TestDenyReasonNonEmpty covers the 🟡 finding: a rule-level deny must return
+// a non-empty reason the caller can show a user, from the rule's own wording
+// or a default.
+func TestDenyReasonNonEmpty(t *testing.T) {
+	e := engineFromConfig(t, `
+default: ask
+rules:
+  - action: commit
+    site: "blocked.example"
+    decision: deny
+  - action: payment
+    site: "no-pay.example"
+    decision: deny
+    reason: "payments to this site are forbidden"
+`)
+	def := e.Check(callFor(ActionCommit, "blocked.example"))
+	if def.Decision != DecisionDeny || def.Reason == "" {
+		t.Errorf("deny without rule reason = %+v, want deny with a default reason", def)
+	}
+	custom := e.Check(callFor(ActionPayment, "no-pay.example"))
+	if custom.Reason != "payments to this site are forbidden" {
+		t.Errorf("deny with rule reason = %q, want the rule's reason", custom.Reason)
+	}
+}
+
+// TestApprovalExpires checks that a pending approval is single-use in time as
+// well as in count: past its TTL the re-send is refused.
+func TestApprovalExpires(t *testing.T) {
+	e := NewDefaultEngine()
+	call := callFor(ActionCommit, "x.example")
+	first := e.Check(call)
+	if first.Decision != DecisionAsk {
+		t.Fatalf("first = %s, want ask", first.Decision)
+	}
+	// Age the approval past its TTL (same package: reach the store directly).
+	e.approvals.mu.Lock()
+	a := e.approvals.byID[first.ApprovalID]
+	a.createdAt = time.Now().Add(-approvalTTL - time.Second)
+	e.approvals.byID[first.ApprovalID] = a
+	e.approvals.mu.Unlock()
+
+	call.ApprovalID = first.ApprovalID
+	got := e.Check(call)
+	if got.Decision != DecisionDeny {
+		t.Fatalf("expired approval = %s, want deny", got.Decision)
+	}
+	if !strings.Contains(got.Reason, "expired") {
+		t.Errorf("expired reason = %q, want it to mention expiry", got.Reason)
 	}
 }
 
