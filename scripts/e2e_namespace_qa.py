@@ -1,38 +1,39 @@
 #!/usr/bin/env python3
-"""TO (rd_test) independent black-box verification of DO-716: the runvm://
-resource namespace consolidation and the all-resource browser.
+"""TO (rd_test) independent black-box verification of DO-716 (four-category
+rework): the runvm:// resource namespace consolidated as user/resources/
+agent/system, with legacy URIs kept as aliases.
 
 Drives the real runvm binary over stdio MCP and the HTTP console API —
 protocol level only, no access to internals. Covered:
 
-  A. stdio resources/list grouping:
-     1. resources/list returns a `namespaces` overview (8 reserved system
-        paths + files + screenshot + pdf) and every listed resource carries a
-        `namespace` grouping key.
-     2. Every reserved system path (status/resources/monitor/sessions/
-        profiles/tools/flags/gpu) is readable and returns structured JSON.
-  B. Legacy files contract (acceptance: old files/<path> keeps working):
-     3. runvm_write returns the legacy runvm://files/<path> URI, and
-        resources/read on that exact URI works.
-     4. resources/read on runvm://files/user/<path> returns the SAME content
-        (alias equivalence), and resources/list lists the file once, in
-        canonical files/user form, grouped under "files:user".
-     5. runvm_upload keeps the legacy contract too.
-  C. Business-output landing (acceptance: screenshot/PDF land under
-     files/artifact/<source>/<session>/, functional entries still read the
-     latest):
-     6. h5_screenshot lands a PNG under <data>/artifacts/screenshot/<session>/
-        and the artifact is listed/readable as runvm://files/artifact/...;
-        runvm://screenshot/<session> still returns the latest from memory.
-     7. h5_pdf lands a PDF under <data>/artifacts/pdf/<session>/.
-  D. profiles privacy boundary (acceptance: metadata only, no cookie leak):
-     8. A seeded profile directory with a marker "cookie" file shows up as
-        metadata (name/dir/size/mtime/active_sessions) and the marker bytes
-        never appear in the resource payload.
-  E. Console API (/api/resources):
-     9. Returns `resources` + `namespaces` (8 read-only system nodes);
-        files/user entries are writable with the relative path as `name`,
-        system and artifact entries are not writable.
+  A. resources/list four-category grouping:
+     1. `namespaces` overview is exactly the four groups in presentation
+        order: user (files, writable), resources (files, children
+        screenshot/pdf), agent (readonly, children tools/prompts), system
+        (readonly, children status/monitor/sessions/profiles/flags/gpu).
+     2. Every listed resource carries a `namespace` key in
+        {user, resources, agent, system}.
+  B. Legacy alias matrix (acceptance: old URIs keep working, contract
+     intact) — each legacy form reads byte-identical content to its
+     canonical form:
+       runvm://status              ≡ runvm://system/status
+       runvm://tools               ≡ runvm://agent/tools
+       runvm://files/<path>        ≡ runvm://user/<path>  (write/upload too)
+       runvm://screenshot/<sess>   ≡ runvm://resources/screenshot/<sess>
+       runvm://pdf/<sess>          ≡ runvm://resources/pdf/<sess>
+     …and a never-sanctioned alias (runvm://profiles) stays unknown.
+  C. Canonical read-only paths all return structured JSON:
+     system/{status,monitor,sessions,profiles,flags,gpu}, agent/tools,
+     agent/prompts.
+  D. Business-output landing: h5_screenshot/h5_pdf land real PNG/PDF bytes
+     under <data>/artifacts/<source>/<session>/, are listed/readable as
+     runvm://resources/<source>/<session>/<file> (namespace=resources), and
+     the functional entries still serve the latest from memory.
+  E. profiles privacy boundary: a seeded profile with marker "cookie" files
+     shows up as metadata only; the marker bytes never appear in the payload.
+  F. Console API (/api/resources): the four namespace groups with the right
+     kind/writable flags; user entries writable with store-relative name +
+     sha256; resources//agent//system/ entries read-only.
 
 Usage: RUNVM_BIN=./bin/runvm python3 scripts/e2e_namespace_qa.py
 Exit code is non-zero if any check fails.
@@ -137,87 +138,77 @@ class Stdio:
             self.p.kill()
 
 
-RESERVED = ["status", "resources", "monitor", "sessions", "profiles", "tools", "flags", "gpu"]
+SYSTEM = ["status", "monitor", "sessions", "profiles", "flags", "gpu"]
+AGENT = ["tools", "prompts"]
+SOURCES = ["screenshot", "pdf"]
 
 
 def part_a_catalog(c):
-    print("== A. resources/list namespace grouping ==")
+    print("== A. resources/list four-category grouping ==")
     result = c.list_resources()
     resources = result.get("resources", [])
-    namespaces = result.get("namespaces", [])
-    check("A1 resources/list has namespaces overview", isinstance(namespaces, list) and len(namespaces) >= 8,
-          f"{len(namespaces)} descriptors")
-    names = [n.get("name") for n in namespaces]
-    check("A1 all 8 reserved paths present in overview", all(r in names for r in RESERVED), names)
-    kinds = {n.get("name"): n.get("kind") for n in namespaces}
-    check("A1 reserved paths are kind=system", all(kinds.get(r) == "system" for r in RESERVED), kinds)
-    check("A1 files descriptor is writable", any(
-        n.get("name") == "files" and n.get("kind") == "files" and n.get("writable") for n in namespaces))
-    check("A1 every resource entry carries a namespace key",
-          all(e.get("namespace") for e in resources) and len(resources) > 0,
-          f"{len(resources)} entries")
+    groups = result.get("namespaces", [])
+    names = [g.get("name") for g in groups]
+    check("A1 namespaces overview is exactly the four groups, in order",
+          names == ["user", "resources", "agent", "system"], names)
+    by = {g["name"]: g for g in groups}
+    check("A1 user group: files kind, writable",
+          by.get("user", {}).get("kind") == "files" and by["user"].get("writable") is True, by.get("user"))
+    check("A1 resources group: files kind, children screenshot/pdf",
+          by.get("resources", {}).get("kind") == "files"
+          and by["resources"].get("children") == SOURCES, by.get("resources"))
+    check("A1 agent group: readonly, children tools/prompts",
+          by.get("agent", {}).get("kind") == "readonly"
+          and by["agent"].get("writable") is False
+          and by["agent"].get("children") == AGENT, by.get("agent"))
+    check("A1 system group: readonly, children status/monitor/sessions/profiles/flags/gpu",
+          by.get("system", {}).get("kind") == "readonly"
+          and by["system"].get("writable") is False
+          and by["system"].get("children") == SYSTEM, by.get("system"))
+    check("A2 every resource entry carries a four-category namespace key",
+          len(resources) > 0 and all(e.get("namespace") in ("user", "resources", "agent", "system")
+                                     for e in resources),
+          sorted({e.get("namespace") for e in resources}))
     uris = {e.get("uri") for e in resources}
-    check("A1 catalog lists every reserved URI", all(f"runvm://{r}" in uris for r in RESERVED),
-          sorted(u for u in uris if u and u.count("/") == 2))
-
-    print("== A2. every reserved path reads structured JSON ==")
-    for r in RESERVED:
-        content, err = c.read_resource(f"runvm://{r}")
-        if err:
-            check(f"A2 runvm://{r} readable", False, err)
-            continue
-        text = content.get("text", "")
-        try:
-            data = json.loads(text)
-            ok = isinstance(data, (dict, list))
-        except Exception:
-            ok, data = False, None
-        check(f"A2 runvm://{r} returns structured JSON", ok, str(text)[:80])
-    # spot-check structures
-    _, data = None, {}
-    content, _ = c.read_resource("runvm://monitor")
-    mon = json.loads(content.get("text", "{}"))
-    check("A2 monitor has live + reserved counters",
-          isinstance(mon.get("active_sessions"), int)
-          and "total_sessions" in mon and "total_calls" in mon and "reclaimed" in mon, mon)
-    content, _ = c.read_resource("runvm://gpu")
-    gpu = json.loads(content.get("text", "{}"))
-    check("A2 gpu is the lightweight backend view",
-          all(k in gpu for k in ("android", "ios", "h5"))
-          and isinstance(gpu["android"].get("sessions"), int), gpu)
-    content, _ = c.read_resource("runvm://flags")
-    flags = json.loads(content.get("text", "{}"))
-    fnames = [f.get("name") for f in flags.get("flags", [])]
-    check("A2 flags lists runtime configuration",
-          "max_sessions" in fnames and "idle_timeout" in fnames, fnames)
-    content, _ = c.read_resource("runvm://sessions")
-    sess = json.loads(content.get("text", "{}"))
-    check("A2 sessions has live + reclaimed", "sessions" in sess and "reclaimed" in sess,
-          list(sess.keys()))
-    content, _ = c.read_resource("runvm://resources")
-    over = json.loads(content.get("text", "{}"))
-    check("A2 resources overview names the scheme + namespaces",
-          over.get("scheme") == "runvm://" and isinstance(over.get("namespaces"), list),
-          over.get("scheme"))
+    check("A2 catalog lists every canonical system URI",
+          all(f"runvm://system/{r}" in uris for r in SYSTEM),
+          sorted(u for u in uris if u and u.startswith("runvm://system")))
+    check("A2 catalog lists canonical agent URIs",
+          all(f"runvm://agent/{r}" in uris for r in AGENT),
+          sorted(u for u in uris if u and u.startswith("runvm://agent")))
 
 
-def part_b_legacy(c, tmp):
-    print("== B. legacy files/<path> contract ==")
+def part_b_aliases(c, tmp):
+    print("== B. legacy alias matrix (byte-identical) ==")
+
+    def pair(alias, canonical, label):
+        a, err_a = c.read_resource(alias)
+        b, err_b = c.read_resource(canonical)
+        ok_text = (err_a is None and err_b is None
+                   and a.get("text") is not None and a.get("text") == b.get("text"))
+        ok_blob = (err_a is None and err_b is None
+                   and bool(a.get("blob")) and a.get("blob") == b.get("blob"))
+        ok = bool(ok_text or ok_blob)
+        check(f"{label} {alias} ≡ {canonical}", ok, "" if ok else (err_a or err_b or "content mismatch"))
+
+    pair("runvm://status", "runvm://system/status", "B1")
+    pair("runvm://tools", "runvm://agent/tools", "B2")
+
     out = c.call("runvm_write", target="qa-ns/hello.txt", content="hello-namespace")
-    check("B1 runvm_write returns legacy runvm://files/<path> URI",
+    check("B3 runvm_write returns legacy runvm://files/<path> URI (contract intact)",
           "runvm://files/qa-ns/hello.txt" in out, out)
-    content, err = c.read_resource("runvm://files/qa-ns/hello.txt")
-    check("B2 legacy URI reads back", err is None and content.get("text") == "hello-namespace",
-          err or content.get("mimeType"))
-    content2, err2 = c.read_resource("runvm://files/user/qa-ns/hello.txt")
-    check("B3 files/user alias reads the SAME content",
-          err2 is None and content2.get("text") == "hello-namespace", err2 or "")
+    legacy, err_l = c.read_resource("runvm://files/qa-ns/hello.txt")
+    canon, err_c = c.read_resource("runvm://user/qa-ns/hello.txt")
+    ok_b3 = (err_l is None and err_c is None
+             and legacy.get("text") == canon.get("text") == "hello-namespace")
+    check("B3 legacy files/<path> ≡ canonical user/<path>", ok_b3,
+          "" if ok_b3 else (err_l or err_c or "content mismatch"))
     listing = c.list_resources().get("resources", [])
     matches = [e for e in listing if "qa-ns/hello.txt" in (e.get("uri") or "")]
-    check("B4 file listed once, canonical files/user form, grouped files:user",
+    check("B4 file listed once, canonical runvm://user/ form, namespace=user",
           len(matches) == 1
-          and matches[0]["uri"] == "runvm://files/user/qa-ns/hello.txt"
-          and matches[0].get("namespace") == "files:user",
+          and matches[0]["uri"] == "runvm://user/qa-ns/hello.txt"
+          and matches[0].get("namespace") == "user",
           [(m.get("uri"), m.get("namespace")) for m in matches])
 
     local = os.path.join(tmp, "upload-src.txt")
@@ -229,53 +220,95 @@ def part_b_legacy(c, tmp):
     check("B5 legacy upload URI reads back", err is None and content.get("text") == "upload-contract",
           err or "")
 
+    _, err = c.read_resource("runvm://profiles")
+    check("B6 never-sanctioned alias runvm://profiles stays unknown", err is not None,
+          err and err.get("message", "")[:80] if isinstance(err, dict) else err)
 
-def part_c_artifacts(c, tmp):
-    print("== C. screenshot/PDF land under files/artifact/ ==")
+
+def part_c_readonly(c):
+    print("== C. canonical read-only paths return structured JSON ==")
+    for uri in [f"runvm://system/{r}" for r in SYSTEM] + [f"runvm://agent/{r}" for r in AGENT]:
+        content, err = c.read_resource(uri)
+        if err:
+            check(f"C1 {uri} readable", False, err)
+            continue
+        text = content.get("text", "")
+        try:
+            data = json.loads(text)
+            ok = isinstance(data, (dict, list))
+        except Exception:
+            ok, data = False, None
+        check(f"C1 {uri} returns structured JSON", ok, str(text)[:80])
+    content, _ = c.read_resource("runvm://system/monitor")
+    mon = json.loads(content.get("text", "{}"))
+    check("C2 monitor has live + reserved counters",
+          isinstance(mon.get("active_sessions"), int)
+          and "total_sessions" in mon and "total_calls" in mon and "reclaimed" in mon, mon)
+    content, _ = c.read_resource("runvm://system/gpu")
+    gpu = json.loads(content.get("text", "{}"))
+    check("C2 gpu is the lightweight backend view",
+          all(k in gpu for k in ("android", "ios", "h5"))
+          and isinstance(gpu["android"].get("sessions"), int), gpu)
+    content, _ = c.read_resource("runvm://system/flags")
+    fnames = [f.get("name") for f in json.loads(content.get("text", "{}")).get("flags", [])]
+    check("C2 flags lists runtime configuration",
+          "max_sessions" in fnames and "idle_timeout" in fnames, fnames)
+    content, _ = c.read_resource("runvm://agent/prompts")
+    prompts = json.loads(content.get("text", "{}")).get("prompts")
+    check("C2 agent/prompts lists prompt templates",
+          isinstance(prompts, list) and all("name" in p for p in prompts),
+          f"{len(prompts) if isinstance(prompts, list) else '?'} prompts")
+
+
+def part_d_artifacts(c, tmp):
+    print("== D. screenshot/PDF land under resources/, functional entries serve latest ==")
     opened = json.loads(c.call("h5_open", target=PAGE, visible=True))
     sid = opened["session"]
     shot = c.call("h5_screenshot", session=sid)
-    check("C1 h5_screenshot ok", "PNG" in shot, shot[:80])
-    shot_dir = os.path.join(tmp, "data", "artifacts", "screenshot", sid)
-    landed = sorted(glob.glob(os.path.join(shot_dir, "*.png")))
-    check("C1 screenshot landed under artifacts/screenshot/<session>/", len(landed) >= 1, landed)
+    check("D1 h5_screenshot ok", "PNG" in shot, shot[:80])
+    landed = sorted(glob.glob(os.path.join(tmp, "data", "artifacts", "screenshot", sid, "*.png")))
+    check("D1 screenshot landed under artifacts/screenshot/<session>/", len(landed) >= 1, landed)
     if landed:
         with open(landed[-1], "rb") as f:
-            magic = f.read(8)
-        check("C1 landed file is a real PNG", magic.startswith(b"\x89PNG"), magic[:4])
-    content, err = c.read_resource(f"runvm://screenshot/{sid}")
-    check("C2 functional entry runvm://screenshot/<session> still reads latest",
-          err is None and bool(content.get("blob")), err or content.get("mimeType"))
+            check("D1 landed file is a real PNG", f.read(8).startswith(b"\x89PNG"))
+    alias, err_a = c.read_resource(f"runvm://screenshot/{sid}")
+    canon, err_c = c.read_resource(f"runvm://resources/screenshot/{sid}")
+    ok_d2 = (err_a is None and err_c is None
+             and bool(alias.get("blob")) and alias.get("blob") == canon.get("blob"))
+    check("D2 functional entry alias ≡ canonical, latest from memory", ok_d2,
+          "" if ok_d2 else (err_a or err_c or "blob mismatch"))
     listing = c.list_resources().get("resources", [])
-    art = [e for e in listing if e.get("namespace") == "files:artifact"
-           and f"screenshot/{sid}/" in (e.get("uri") or "")]
-    check("C3 artifact listed as runvm://files/artifact/screenshot/<session>/..., grouped",
-          len(art) >= 1 and all(e["uri"].startswith("runvm://files/artifact/") for e in art),
-          [(e.get("uri"), e.get("namespace")) for e in art])
+    art = [e for e in listing if e.get("namespace") == "resources"
+           and f"resources/screenshot/{sid}/" in (e.get("uri") or "")]
+    check("D3 artifact listed as runvm://resources/screenshot/<session>/<file>",
+          len(art) >= 1, [(e.get("uri"), e.get("namespace")) for e in art])
     if art:
         content, err = c.read_resource(art[-1]["uri"])
-        raw = b""
-        if err is None and content.get("blob"):
-            raw = base64.b64decode(content["blob"])
-        check("C3 artifact URI readable, PNG bytes round-trip",
-              err is None and raw.startswith(b"\x89PNG"), err or len(raw))
+        raw = base64.b64decode(content.get("blob", "")) if err is None and content.get("blob") else b""
+        check("D3 artifact URI readable, PNG bytes round-trip", raw.startswith(b"\x89PNG"), len(raw))
     pdf = c.call("h5_pdf", session=sid)
-    check("C4 h5_pdf ok", "PDF" in pdf, pdf[:80])
-    pdf_dir = os.path.join(tmp, "data", "artifacts", "pdf", sid)
-    landed_pdf = sorted(glob.glob(os.path.join(pdf_dir, "*.pdf")))
-    check("C4 pdf landed under artifacts/pdf/<session>/", len(landed_pdf) >= 1, landed_pdf)
+    check("D4 h5_pdf ok", "PDF" in pdf, pdf[:80])
+    landed_pdf = sorted(glob.glob(os.path.join(tmp, "data", "artifacts", "pdf", sid, "*.pdf")))
+    check("D4 pdf landed under artifacts/pdf/<session>/", len(landed_pdf) >= 1, landed_pdf)
     if landed_pdf:
         with open(landed_pdf[-1], "rb") as f:
-            magic = f.read(5)
-        check("C4 landed file is a real PDF", magic == b"%PDF-", magic)
-    content, err = c.read_resource(f"runvm://pdf/{sid}")
-    check("C4 functional entry runvm://pdf/<session> still reads latest",
-          err is None and bool(content.get("blob")), err or content.get("mimeType"))
+            check("D4 landed file is a real PDF", f.read(5) == b"%PDF-")
+    alias, err_a = c.read_resource(f"runvm://pdf/{sid}")
+    canon, err_c = c.read_resource(f"runvm://resources/pdf/{sid}")
+    ok_d4 = (err_a is None and err_c is None
+             and bool(alias.get("blob")) and alias.get("blob") == canon.get("blob"))
+    check("D4 pdf alias ≡ canonical functional entry", ok_d4,
+          "" if ok_d4 else (err_a or err_c or "blob mismatch"))
+    listing = c.list_resources().get("resources", [])
+    art_pdf = [e for e in listing if e.get("namespace") == "resources"
+               and f"resources/pdf/{sid}/" in (e.get("uri") or "")]
+    check("D4 pdf artifact listed under resources/", len(art_pdf) >= 1,
+          [e.get("uri") for e in art_pdf])
     c.call("h5_close", session=sid)
 
 
-def part_d_profiles(tmp):
-    print("== D. profiles metadata only, no cookie leak ==")
+def part_e_profiles(tmp):
+    print("== E. profiles metadata only, no cookie leak ==")
     marker = "SECRET_COOKIE_TOKEN_9f3c"
     prof = os.path.join(tmp, "data", "profiles", "qa-prof")
     os.makedirs(os.path.join(prof, "storage"), exist_ok=True)
@@ -284,19 +317,19 @@ def part_d_profiles(tmp):
     with open(os.path.join(prof, "storage", "localstorage-leveldb"), "w") as f:
         f.write(marker)
     c = Stdio(ENV)
-    content, err = c.read_resource("runvm://profiles")
-    check("D1 runvm://profiles readable", err is None, err or "")
+    content, err = c.read_resource("runvm://system/profiles")
+    check("E1 runvm://system/profiles readable", err is None, err or "")
     raw = content.get("text", "")
     data = json.loads(raw) if raw else []
     entry = next((p for p in data if p.get("name") == "qa-prof"), None)
-    check("D1 seeded profile listed as metadata",
+    check("E1 seeded profile listed as metadata",
           entry is not None
           and entry.get("directory", "").endswith(os.path.join("profiles", "qa-prof"))
           and isinstance(entry.get("size_bytes"), int) and entry.get("size_bytes") > 0
           and "last_modified" in entry and "active_sessions" in entry
           and entry.get("persistent") is True,
           entry)
-    check("D2 marker bytes never appear in profiles payload", marker not in raw,
+    check("E2 marker bytes never appear in profiles payload", marker not in raw,
           f"payload {len(raw)} bytes")
     c.close()
 
@@ -323,8 +356,8 @@ def http_json(port, path, method="GET", body=None, cookie=None, token="qa-token"
         return resp.status, json.loads(resp.read() or b"{}"), set_cookie
 
 
-def part_e_console(tmp):
-    print("== E. console /api/resources grouping + writable flags ==")
+def part_f_console(tmp):
+    print("== F. console /api/resources four groups + writable flags ==")
     env = base_env(tmp, {
         "RUNVM_CONSOLE_USER": "admin",
         "RUNVM_CONSOLE_PASSWORD": "qa-pass-123",
@@ -343,38 +376,43 @@ def part_e_console(tmp):
             except Exception:
                 time.sleep(0.25)
         else:
-            check("E0 console http up", False, "healthz never answered")
+            check("F0 console http up", False, "healthz never answered")
             return
         status, _, set_cookie = http_json(port, "/api/login", "POST",
                                           {"username": "admin", "password": "qa-pass-123"})
         cookie = set_cookie.split(";")[0]
-        check("E0 console login", status == 200 and cookie, status)
+        check("F0 console login", status == 200 and cookie, status)
         status, body, _ = http_json(port, "/api/resources", cookie=cookie)
-        check("E1 /api/resources 200", status == 200, status)
-        namespaces = body.get("namespaces", [])
-        check("E1 namespaces lists 8 read-only system nodes",
-              len(namespaces) == 8
-              and all(n.get("uri") == f"runvm://{n.get('name')}" for n in namespaces)
-              and all(n.get("writable") is False for n in namespaces),
-              [(n.get("name"), n.get("writable")) for n in namespaces])
+        check("F1 /api/resources 200", status == 200, status)
+        groups = body.get("namespaces", [])
+        by = {g.get("name"): g for g in groups}
+        check("F1 four groups: user writable files, resources files, agent/system readonly",
+              [g.get("name") for g in groups] == ["user", "resources", "agent", "system"]
+              and by["user"].get("kind") == "files" and by["user"].get("writable") is True
+              and by["resources"].get("kind") == "files"
+              and by["agent"].get("kind") == "readonly" and by["agent"].get("writable") is False
+              and by["system"].get("kind") == "readonly" and by["system"].get("writable") is False,
+              [(g.get("name"), g.get("kind"), g.get("writable")) for g in groups])
+        sys_children = {ch.get("name"): ch.get("uri") for ch in by.get("system", {}).get("children", [])}
+        agent_children = {ch.get("name"): ch.get("uri") for ch in by.get("agent", {}).get("children", [])}
+        check("F1 system children are the canonical system/ URIs",
+              set(sys_children) == set(SYSTEM)
+              and all(u == f"runvm://system/{n}" for n, u in sys_children.items()), sys_children)
+        check("F1 agent children are tools/prompts canonical URIs",
+              set(agent_children) == set(AGENT)
+              and all(u == f"runvm://agent/{n}" for n, u in agent_children.items()), agent_children)
         resources = body.get("resources", [])
-        user_file = next((e for e in resources if e.get("uri") == "runvm://files/user/qa-ns/hello.txt"), None)
-        check("E2 files/user entry writable, name is the store-relative path, has sha256",
+        user_file = next((e for e in resources if e.get("uri") == "runvm://user/qa-ns/hello.txt"), None)
+        check("F2 user entry writable, name is store-relative path, has sha256",
               user_file is not None
               and user_file.get("writable") is True
               and user_file.get("name") == "qa-ns/hello.txt"
-              and user_file.get("namespace") == "files:user"
-              and bool(user_file.get("sha256")),
-              user_file)
-        system_entries = [e for e in resources if (e.get("uri") or "") in {f"runvm://{r}" for r in RESERVED}]
-        check("E3 system resources are read-only and carry their namespace key",
-              len(system_entries) >= 8
-              and all(e.get("writable") is False for e in system_entries)
-              and all(e.get("namespace") for e in system_entries),
-              [(e.get("uri"), e.get("writable"), e.get("namespace")) for e in system_entries][:3])
-        artifact_entries = [e for e in resources if e.get("namespace") == "files:artifact"]
-        check("E4 artifact entries read-only", all(e.get("writable") is False for e in artifact_entries),
-              f"{len(artifact_entries)} artifact entries")
+              and user_file.get("namespace") == "user"
+              and bool(user_file.get("sha256")), user_file)
+        ro = [e for e in resources if e.get("namespace") in ("system", "agent", "resources")]
+        check("F3 system/agent/resources entries all read-only",
+              len(ro) > 0 and all(e.get("writable") is False for e in ro),
+              f"{len(ro)} read-only entries")
     finally:
         proc.terminate()
         try:
@@ -392,11 +430,12 @@ if __name__ == "__main__":
     try:
         c = Stdio(ENV)
         part_a_catalog(c)
-        part_b_legacy(c, tmp)
-        part_c_artifacts(c, tmp)
+        part_b_aliases(c, tmp)
+        part_c_readonly(c)
+        part_d_artifacts(c, tmp)
         c.close()
-        part_d_profiles(tmp)
-        part_e_console(tmp)
+        part_e_profiles(tmp)
+        part_f_console(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print()
