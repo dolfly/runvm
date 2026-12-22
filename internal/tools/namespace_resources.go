@@ -51,7 +51,7 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	srv.AddResource(mcp.Resource{
 		URI:         "runvm://system/flags",
 		Name:        "Runtime flags",
-		Description: "Runtime configuration values. Read-only here; runtime mutation lands in the flags task.",
+		Description: "Runtime configuration values with type, mutability (runtime|restart|locked) and persistence annotations. Runtime-editable flags can be changed through the console.",
 		MimeType:    "application/json",
 		Read: func(context.Context) (any, error) {
 			return s.flagsData(), nil
@@ -129,18 +129,6 @@ func (s *Set) gpuData() map[string]any {
 		},
 		"h5": map[string]any{
 			"sessions": s.H5.Len(),
-		},
-	}
-}
-
-// flagsData is the runvm://system/flags document: the runtime configuration
-// values. It is a read-only snapshot here; the flags task adds the full list,
-// the mutability/persistence annotations and the dynamic-modification path.
-func (s *Set) flagsData() map[string]any {
-	return map[string]any{
-		"flags": []map[string]any{
-			{"name": "max_sessions", "value": s.Limits.MaxSessions},
-			{"name": "idle_timeout", "value": s.Limits.IdleTimeout.String()},
 		},
 	}
 }

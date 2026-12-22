@@ -5,8 +5,8 @@ import { t } from "../i18n";
 export function renderLogin(onSuccess: () => void): HTMLElement {
   // DESIGN §7.1: after login, return to the path the user was trying to reach.
   // A `?next=` param (if a future server-side redirect adds one) wins; otherwise
-  // fall back to the current deep-link path, so visiting /resources/tools while
-  // logged out lands you back on /resources/tools after signing in.
+  // fall back to the current deep-link path, so visiting /resources/files while
+  // logged out lands you back on /resources/files after signing in.
   const next = nextPath();
 
   const wrap = el("div", { class: "login-wrap" });

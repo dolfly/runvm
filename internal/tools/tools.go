@@ -47,6 +47,18 @@ type Set struct {
 	IOS     *session.Store[*ios.Session]
 	H5      *session.Store[*h5.Session]
 
+	// flagsMu guards Limits and startupLimits, so a runtime flag change cannot
+	// race a reaper tick, an h5_open quota check or a runvm_status read.
+	flagsMu       sync.Mutex
+	startupLimits Limits
+
+	// Console identity, surfaced in the runvm://system/flags catalog. Only the
+	// HTTP server populates these; the stdio server has no console or token, so
+	// they stay zero and the credential flags report "unset".
+	ConsoleUser        string
+	ConsolePasswordSet bool
+	TokenSet           bool
+
 	reclaimMu sync.Mutex
 	reclaimed []Reclaimed
 
@@ -113,11 +125,12 @@ type Metrics struct {
 // New builds the MCP server and the session set it operates on.
 func New(version string, limits Limits) (*mcp.Server, *Set) {
 	s := &Set{
-		Version: version,
-		Limits:  limits,
-		Android: session.New[*android.Session]("android"),
-		IOS:     session.New[*ios.Session]("ios"),
-		H5:      session.New[*h5.Session]("h5"),
+		Version:       version,
+		Limits:        limits,
+		startupLimits: limits,
+		Android:       session.New[*android.Session]("android"),
+		IOS:           session.New[*ios.Session]("ios"),
+		H5:            session.New[*h5.Session]("h5"),
 	}
 	// The stores call back after every add and remove; the ledger follows the
 	// live set without either side knowing about the other's internals.
@@ -892,12 +905,13 @@ func (s *Set) metricsSnapshot() Metrics {
 // holding a slot against the next h5_open.
 func (s *Set) reserved() error {
 	s.sweepDead()
-	if s.Limits.MaxSessions <= 0 {
+	lim := s.limits()
+	if lim.MaxSessions <= 0 {
 		return nil
 	}
-	if n := s.Android.Len() + s.IOS.Len() + s.H5.Len(); n >= s.Limits.MaxSessions {
+	if n := s.Android.Len() + s.IOS.Len() + s.H5.Len(); n >= lim.MaxSessions {
 		return fmt.Errorf("session limit reached (%d); close one with android_close/ios_close/h5_close or runvm_close_all, "+
-			"or raise RUNVM_MAX_SESSIONS — live sessions: %s", s.Limits.MaxSessions, s.sessionSummary())
+			"or raise RUNVM_MAX_SESSIONS — live sessions: %s", lim.MaxSessions, s.sessionSummary())
 	}
 	return nil
 }
@@ -1028,10 +1042,11 @@ func (s *Set) h5Details() []map[string]any {
 // timeout. A model that forgets to close a page or an emulator should cost a
 // timer, not a leak, in a server that stays up for days.
 func (s *Set) StartReaper(ctx context.Context) {
-	if s.Limits.IdleTimeout <= 0 {
+	idle := s.limits().IdleTimeout
+	if idle <= 0 {
 		return
 	}
-	interval := s.Limits.IdleTimeout / 2
+	interval := idle / 2
 	if interval < time.Second {
 		interval = time.Second
 	}
@@ -1054,10 +1069,11 @@ func (s *Set) StartReaper(ctx context.Context) {
 
 // reap closes sessions idle past the cutoff and reports how many it closed.
 func (s *Set) reap(now time.Time) int {
-	if s.Limits.IdleTimeout <= 0 {
+	idle := s.limits().IdleTimeout
+	if idle <= 0 {
 		return 0
 	}
-	cutoff := now.Add(-s.Limits.IdleTimeout)
+	cutoff := now.Add(-idle)
 	closed := 0
 	for _, id := range s.Android.IDs() {
 		sess, ok := s.Android.Get(id)
@@ -1194,6 +1210,7 @@ func (s *Set) closeAll(_ context.Context, raw json.RawMessage) (any, error) {
 
 func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 	assets := android.AssetsDir()
+	lim := s.limits()
 	return map[string]any{
 		"version": s.Version,
 		"go":      runtime.Version(),
@@ -1212,8 +1229,8 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 			"sessions": s.H5.Len(),
 		},
 		"limits": map[string]any{
-			"max_sessions": s.Limits.MaxSessions,
-			"idle_timeout": s.Limits.IdleTimeout.String(),
+			"max_sessions": lim.MaxSessions,
+			"idle_timeout": lim.IdleTimeout.String(),
 		},
 		"sessions": map[string]any{
 			"android": s.androidDetails(),

@@ -1,7 +1,7 @@
 // Minimal history.pushState router. Pages render into #app via main.ts; links
 // and page code call go() to switch routes without a full reload (§6.3).
 
-export type Route = "/" | "/sessions" | "/resources" | "/resources/tools" | "/resources/screenshots" | "/resources/files" | "/debug";
+export type Route = "/" | "/sessions" | "/resources" | "/resources/screenshots" | "/resources/files" | "/debug" | "/flags";
 
 const listeners: (() => void)[] = [];
 
@@ -10,10 +10,10 @@ export function currentRoute(): Route {
   if (p === "/" || p === "") return "/";
   if (p === "/sessions") return "/sessions";
   if (p === "/resources") return "/resources";
-  if (p === "/resources/tools") return "/resources/tools";
   if (p === "/resources/screenshots") return "/resources/screenshots";
   if (p === "/resources/files") return "/resources/files";
   if (p === "/debug") return "/debug";
+  if (p === "/flags") return "/flags";
   return "/";
 }
 

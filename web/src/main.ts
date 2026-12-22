@@ -7,10 +7,10 @@ import { renderLogin } from "./pages/login";
 import { renderOverview } from "./pages/overview";
 import { renderSessions } from "./pages/sessions";
 import { renderSearch } from "./pages/search";
-import { renderTools } from "./pages/tools";
 import { renderScreenshots } from "./pages/screenshots";
 import { renderFiles } from "./pages/files";
 import { renderDebug } from "./pages/debug";
+import { renderFlags } from "./pages/flags";
 
 const app = document.getElementById("app")!;
 // Remove the first-paint skeleton now that the real shell is about to mount.
@@ -39,6 +39,7 @@ function renderTopbar(route: Route): HTMLElement {
     [t("nav.sessions"), "/sessions", "/sessions"],
     [t("nav.resources"), "/resources", "/resources"],
     [t("nav.debug"), "/debug", "/debug"],
+    [t("nav.flags"), "/flags", "/flags"],
   ];
   for (const [label, href, r] of items) {
     const a = el("a", { href, class: route === r ? "active" : "" }, label);
@@ -77,7 +78,6 @@ function renderSidebar(route: Route): HTMLElement {
   const side = el("div", { class: "sidebar" });
   const items: [string, string, Route][] = [
     ["⌕", t("nav.search"), "/resources"],
-    ["▦", t("nav.tools"), "/resources/tools"],
     ["▣", t("nav.screenshots"), "/resources/screenshots"],
     ["▤", t("nav.files"), "/resources/files"],
   ];
@@ -100,10 +100,10 @@ function renderPage(route: Route): HTMLElement {
     case "/": return renderOverview();
     case "/sessions": return renderSessions();
     case "/resources": return renderSearch();
-    case "/resources/tools": return renderTools();
     case "/resources/screenshots": return renderScreenshots();
     case "/resources/files": return renderFiles();
     case "/debug": return renderDebug();
+    case "/flags": return renderFlags();
   }
 }
 
