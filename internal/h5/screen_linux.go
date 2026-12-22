@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"math/bits"
 	"os/exec"
+
+	"github.com/dolfly/runvm/internal/reaper"
 )
 
 // capturePNG grabs the whole X root window and returns it as PNG bytes.
@@ -33,14 +36,36 @@ func capturePNG(display string, _ uint32) ([]byte, error) {
 		return nil, fmt.Errorf("screenshot: xwd not found (apt install x11-apps)")
 	}
 	cmd := exec.Command(xwd, "-root", "-silent", "-display", display)
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("screenshot: xwd: %v: %s", err, bytes.TrimSpace(errBuf.Bytes()))
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("screenshot: xwd stdout: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return nil, fmt.Errorf("screenshot: xwd stderr: %w", err)
+	}
+	if _, err := reaper.StartCmd(cmd); err != nil {
+		return nil, fmt.Errorf("screenshot: xwd: %w", err)
 	}
 
-	img, err := decodeXWD(out.Bytes())
+	// Drain stderr concurrently so a chatty xwd cannot block on a full pipe
+	// while the screenshot (stdout) is still being read.
+	errCh := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(stderr)
+		errCh <- b
+	}()
+	out, readErr := io.ReadAll(stdout)
+	errBuf := <-errCh
+
+	if err := reaper.Wait(cmd); err != nil {
+		return nil, fmt.Errorf("screenshot: xwd: %v: %s", err, bytes.TrimSpace(errBuf))
+	}
+	if readErr != nil {
+		return nil, fmt.Errorf("screenshot: xwd stdout: %v", readErr)
+	}
+
+	img, err := decodeXWD(out)
 	if err != nil {
 		return nil, err
 	}

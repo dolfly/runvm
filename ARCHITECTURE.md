@@ -19,6 +19,7 @@
 
 ```
 runvm (MCP server, 主 goroutine = MCP 读循环)
+├── goroutine: reaper                  ← SIGCHLD → wait4(-1) 回收所有子进程
 ├── goroutine: Session.readLoop        ← 读 web-host 的 stdout
 └── child: runvm web-host <target>     ← 主 goroutine = WebKit 事件循环
     └── Xvfb (Linux, 无 DISPLAY 时)     ← Pdeathsig 绑在宿主主线程上
@@ -27,6 +28,8 @@ runvm (MCP server, 主 goroutine = MCP 读循环)
 `web-host` 的 `main` 第一件事就是 `runtime.LockOSThread()`:WebKit 的事件循环必须待在这一根 OS 线程上,任何被调度走的步骤都会让 WebView 在错误的线程上被访问。Xvfb 的 `Pdeathsig` 因此也绑在主线程——宿主被 `SIGKILL` 时 X server 不会变成孤儿。
 
 父进程侧没有任何线程亲和性要求:MCP 读循环把每个请求丢进 goroutine(最多 32 个在飞),`h5_eval` 的等待、不同 Android 会话的调用都可以真正并行。同一个页面的 `h5_eval` 用一把锁串行——页面是单线程的,交错执行会让副作用顺序不可预测。
+
+子进程回收(`internal/reaper`)是父进程的一个后台循环:注册 `SIGCHLD`,每收到一个信号就用 `wait4(-1, WNOHANG)` 把已退出的子进程全部收掉。容器里 runvm 就是 PID 1——`web-host` 退出后,它自己的 Xvfb / WebKit 子进程会 reparent 到 runvm,Go 只对显式 `Wait()` 过的 `exec.Cmd` 收尸,这些「收养来的孙进程」没有对应的 `Cmd`,不处理就会永远以 zombie 形式留在进程表里。所以父进程启动的所有子进程都走 `reaper.StartCmd`/`Wait`(而不是 `cmd.Start`/`cmd.Wait`),reparent 来的孤儿由同一循环顺手收掉。
 
 ## 3. 数据流
 
@@ -93,7 +96,7 @@ buffer 参数是刻意设计:很多 native 接口不返回值,而是往出参里
 ## 5. 生命周期与清理
 
 - 会话是显式资源:`*_close` 释放;`Shutdown()` 在 MCP 进程退出时兜底,杀掉所有子进程、关掉所有 emulator,但**不重写台账**——最后一次活跃快照留给下次启动报 `stale`。
-- `h5_close` 先礼后兵:发 `{"op":"close"}` → 等 3 秒 → `SIGKILL` → `Wait()` 回收,避免僵尸进程。
+- `h5_close` 先礼后兵:发 `{"op":"close"}` → 等 3 秒 → `SIGKILL` → `reaper.Wait()` 回收,避免僵尸进程。
 - 子进程的 stderr 直接继承父进程,不参与协议:WebKit/GTK 的噪声不能污染 stdout 上的 JSON-RPC。
 
 ## 6. 不变式
@@ -105,6 +108,7 @@ buffer 参数是刻意设计:很多 native 接口不返回值,而是往出参里
 3. **不重复关闭。** `ready`/`done` 用 `sync.Once`;`Close()` 幂等。
 4. **超时必须能收敛。** 每个等待都有上限(ready 30s、eval 30s、close 3s、工具 120s)。
 5. **不猜。** 拿不到的值返回错误,不返回零值假装成功。
+6. **主进程的子进程都过 reaper。** 有回收循环的进程(MCP server)派生的子进程都用 `reaper.StartCmd`/`Wait`(或 `Run`),不要直接 `cmd.Wait()`——回收循环里的 `wait4(-1)` 会与旁路的 `Wait` 抢同一个子进程,导致 `h5_close`/截图间歇性报 `wait: no child processes`。`web-host` 没有回收循环,它派生的 Xvfb 仍用 `cmd.Wait()` 收。
 
 ## 7. 刻意不做的事
 

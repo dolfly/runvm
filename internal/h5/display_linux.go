@@ -54,6 +54,12 @@ func ensureDisplay(force bool, width, height int) (bool, error) {
 	}
 	w.Close()
 
+	// Reap Xvfb when it exits, so a crash while this host is alive cannot
+	// leak a zombie under it. It usually dies with the host via Pdeathsig, in
+	// which case the parent's reaper collects it; this Wait covers the case
+	// where Xvfb exits first.
+	go func() { _ = cmd.Wait() }()
+
 	line, err := bufio.NewReader(r).ReadString('\n')
 	if err != nil {
 		_ = cmd.Process.Kill()

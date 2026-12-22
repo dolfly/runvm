@@ -35,6 +35,7 @@ import (
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/persist"
 	"github.com/dolfly/runvm/internal/policy"
+	"github.com/dolfly/runvm/internal/reaper"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/tools"
 )
@@ -59,6 +60,7 @@ func main() {
 			selftest()
 			return
 		case "doctor":
+			reaper.Start()
 			report := doctor.Run(version)
 			report.Print(os.Stdout)
 			if !report.OK() {
@@ -86,6 +88,7 @@ func main() {
 }
 
 func serve() {
+	reaper.Start()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -115,6 +118,7 @@ func serve() {
 // address without a token: an unauthenticated port on this server would let
 // anyone on the network run code in a native emulator.
 func serveHTTP(args []string) {
+	reaper.Start()
 	fs := flag.NewFlagSet("http", flag.ExitOnError)
 	addr := fs.String("addr", envOr("RUNVM_HTTP_ADDR", "127.0.0.1:8765"), "listen address")
 	token := fs.String("token", os.Getenv("RUNVM_TOKEN"), "require Authorization: Bearer <token> (env RUNVM_TOKEN)")

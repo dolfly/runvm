@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/dolfly/runvm/internal/persist"
+	"github.com/dolfly/runvm/internal/reaper"
 )
 
 // defaultReadyTimeout covers a cold page load: spawning the host, starting
@@ -191,7 +192,7 @@ func Open(target string, opts OpenOptions) (*Session, error) {
 	// protocol, so it goes straight to our stderr.
 	cmd.Stderr = os.Stderr
 	progress(0.2, "starting page host")
-	if err := cmd.Start(); err != nil {
+	if _, err := reaper.StartCmd(cmd); err != nil {
 		return nil, fmt.Errorf("h5_open: start host: %w", err)
 	}
 	progress(0.4, "host started, waiting for the page")
@@ -638,7 +639,7 @@ func (s *Session) Close() error {
 		}
 	}
 	_ = s.stdin.Close()
-	return s.cmd.Wait()
+	return reaper.Wait(s.cmd)
 }
 
 // EnvFromHost reads the env blob the parent passed on the command line.
