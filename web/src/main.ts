@@ -89,7 +89,7 @@ function renderSidebar(route: Route): HTMLElement {
     });
     side.appendChild(a);
   }
-  side.appendChild(el("div", { class: "sidebar-root mono", title: "runvm://files" }, `${t("meta.resource_root")}: runvm://files`));
+  side.appendChild(el("div", { class: "sidebar-root mono", title: "runvm://" }, `${t("meta.resource_root")}: runvm://`));
   return side;
 }
 

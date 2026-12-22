@@ -94,12 +94,12 @@ func TestUploadWriteReadRoundTrip(t *testing.T) {
 	}
 	found := false
 	for _, e := range entries {
-		if e.(map[string]any)["uri"] == "runvm://files/docs/note.txt" {
+		if e.(map[string]any)["uri"] == "runvm://files/user/docs/note.txt" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("resources/list missing runvm://files/docs/note.txt: %v", entries)
+		t.Errorf("resources/list missing runvm://files/user/docs/note.txt: %v", entries)
 	}
 
 	// resources/read returns the identical text.

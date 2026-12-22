@@ -1,5 +1,5 @@
 import { el, clear, append } from "../dom";
-import { api, ResourceEntry, blobURL } from "../api";
+import { api, ResourceEntry, NamespaceEntry, blobURL } from "../api";
 import { t, tn } from "../i18n";
 import { fmtBytes, fmtTimeShort, shaPrefix } from "../format";
 import { go } from "../router";
@@ -27,7 +27,7 @@ export function renderFiles(): HTMLElement {
   root.appendChild(viewPane);
 
   // tree pane header + body
-  treePane.appendChild(el("div", { class: "editor-bar" }, el("span", { class: "mute" }, "runvm://files")));
+  treePane.appendChild(el("div", { class: "editor-bar" }, el("span", { class: "mute" }, "runvm://")));
   const treeEl = el("div", { class: "file-tree" });
   treePane.appendChild(treeEl);
 
@@ -55,8 +55,10 @@ export function renderFiles(): HTMLElement {
   viewPane.appendChild(statusBar);
 
   let files: ResourceEntry[] = [];
+  let systemNs: NamespaceEntry[] = [];
   let cwd = new URLSearchParams(window.location.search).get("path") || "";
   let selected: string | null = new URLSearchParams(window.location.search).get("file");
+  let selectedSystem: string | null = null;
   let editing = false;
   let dirty = false;
   let editContent = "";
@@ -100,16 +102,32 @@ export function renderFiles(): HTMLElement {
 
   function renderTree() {
     treeEl.replaceChildren();
-    // fixed read-only entry: the tool catalog lives on the tools page (§8.3)
-    const toolsRow = el("div", { class: "tree-node readonly" });
-    toolsRow.appendChild(el("span", { class: "tree-ic" }, "▦"));
-    toolsRow.appendChild(el("span", { class: "tree-name mono" }, t("files.tools_entry")));
-    toolsRow.appendChild(pill("outline", t("state.readonly")));
-    toolsRow.addEventListener("click", () => go("/resources/tools"));
-    treeEl.appendChild(toolsRow);
 
+    // System reserved paths: read-only nodes whose content renders in the
+    // right pane. Every namespace is always present even before it has data.
+    treeEl.appendChild(el("div", { class: "tree-group" }, t("files.system_group")));
+    for (const ns of systemNs) {
+      const node = el("div", { class: "tree-node readonly" + (selectedSystem === ns.uri ? " selected" : "") });
+      node.appendChild(el("span", { class: "tree-ic" }, "▦"));
+      node.appendChild(el("span", { class: "tree-name mono" }, ns.name));
+      node.appendChild(pill("outline", t("state.readonly")));
+      node.addEventListener("click", () => viewSystem(ns.uri));
+      treeEl.appendChild(node);
+    }
+
+    treeEl.appendChild(el("div", { class: "tree-group" }, "runvm://files"));
     const roots = buildTree();
     for (const n of roots) treeEl.appendChild(renderTreeNode(n, 0));
+  }
+
+  function viewSystem(uri: string) {
+    selectedSystem = uri;
+    selected = null;
+    editing = false;
+    dirty = false;
+    renderTree();
+    renderList();
+    void renderView();
   }
 
   function renderTreeNode(n: Tree, depth: number): HTMLElement {
@@ -141,6 +159,7 @@ export function renderFiles(): HTMLElement {
 
   function setCwd(dir: string) {
     cwd = dir;
+    selectedSystem = null;
     go(`/resources/files?path=${encodeURIComponent(dir)}`);
     renderList();
     renderCrumb();
@@ -148,6 +167,7 @@ export function renderFiles(): HTMLElement {
 
   function select(name: string) {
     selected = name;
+    selectedSystem = null;
     editing = false;
     dirty = false;
     go(`/resources/files?path=${encodeURIComponent(cwd)}&file=${encodeURIComponent(name)}`);
@@ -246,6 +266,10 @@ export function renderFiles(): HTMLElement {
     clear(viewBar);
     clear(viewBody);
     clear(statusBar);
+    if (selectedSystem) {
+      await renderSystemView();
+      return;
+    }
     if (!selected) {
       viewBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc")));
       return;
@@ -330,6 +354,38 @@ export function renderFiles(): HTMLElement {
       entry.sha256 ? el("span", {}, `sha256 ${shaPrefix(entry.sha256)}…`) : null,
       el("span", { class: "spacer" }),
       writable ? pill("ok", t("state.writable"), { dot: "ok" }) : pill("outline", t("state.readonly")),
+    );
+  }
+
+  async function renderSystemView() {
+    const ns = systemNs.find((n) => n.uri === selectedSystem);
+    if (!ns) {
+      viewBody.appendChild(errorState(t("error.not_found"), selectedSystem || ""));
+      return;
+    }
+    viewBar.appendChild(el("span", { class: "mono" }, ns.uri));
+    viewBar.appendChild(pill("outline", t("state.readonly")));
+    viewBar.appendChild(el("span", { class: "spacer" }));
+    if (ns.description) viewBar.appendChild(el("span", { class: "mute" }, ns.description));
+
+    try {
+      const r = await api.read(ns.uri);
+      const text = r.text ?? "";
+      try {
+        viewBody.appendChild(jsonTree(JSON.parse(text)));
+      } catch {
+        viewBody.appendChild(el("pre", { class: "codeblock" }, text));
+      }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      viewBody.appendChild(errorState(t("error.load_failed"), msg));
+    }
+
+    clear(statusBar);
+    append(statusBar,
+      el("span", {}, "application/json"),
+      el("span", { class: "spacer" }),
+      pill("outline", t("state.readonly")),
     );
   }
 
@@ -423,6 +479,7 @@ export function renderFiles(): HTMLElement {
 
   async function reload() {
     const res = await api.resources();
+    systemNs = res.namespaces || [];
     files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://files/"));
     renderTree();
     renderList();
@@ -487,6 +544,7 @@ export function renderFiles(): HTMLElement {
   void (async () => {
     try {
       const res = await api.resources();
+      systemNs = res.namespaces || [];
       files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://files/"));
       renderTree();
       renderCrumb();

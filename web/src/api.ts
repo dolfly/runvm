@@ -54,7 +54,7 @@ export const api = {
   status(): Promise<Status> {
     return req("GET", "/api/status");
   },
-  resources(): Promise<{ resources: ResourceEntry[] }> {
+  resources(): Promise<{ resources: ResourceEntry[]; namespaces?: NamespaceEntry[] }> {
     return req("GET", "/api/resources");
   },
   read(uri: string): Promise<{ uri: string; mimeType: string; text?: string; blob?: string }> {
@@ -89,8 +89,19 @@ export interface ResourceEntry {
   mimeType?: string;
   size?: number;
   writable?: boolean;
+  namespace?: string;
   sha256?: string;
   mod_time?: string;
+}
+
+// NamespaceEntry is one read-only system path in the resource browser tree.
+export interface NamespaceEntry {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  writable: boolean;
+  namespace?: string;
 }
 
 export interface Status {

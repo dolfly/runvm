@@ -339,6 +339,8 @@ button { font: inherit; }
 .tree-node:hover { background: var(--c-surface-soft); }
 .tree-node.selected { background: var(--c-accent-soft); }
 .tree-node .pill { margin-left: auto; }
+.tree-group { padding: var(--s-2) var(--s-2) 4px; margin-top: var(--s-1); font-size: 12px; line-height: 18px; font-weight: 500; color: var(--c-mute); border-bottom: 1px solid var(--c-hairline); }
+.tree-group:first-child { margin-top: 0; }
 .tree-arrow { width: 14px; flex: none; color: var(--c-mute); font-size: 11px; text-align: center; }
 .tree-ic { width: 14px; flex: none; text-align: center; color: var(--c-mute); }
 .tree-name { font-size: var(--fs-mono-sm); overflow: hidden; text-overflow: ellipsis; }

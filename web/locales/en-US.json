@@ -137,6 +137,7 @@
   "debug.view_raw": "View raw",
   "files.tools_entry": "Tool catalog",
   "files.status_entry": "Status",
+  "files.system_group": "System paths",
   "files.readonly_desc": "read-only resource",
   "files.drag_hint": "Drop to upload to {path}",
   "files.discard_confirm_title": "Discard unsaved changes?",

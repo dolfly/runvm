@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+
+	"github.com/dolfly/runvm/internal/namespace"
 )
 
 // Resources and prompts: the read-only half of the surface. A resource is
@@ -30,6 +32,11 @@ type resourceEntry struct {
 	Description string `json:"description,omitempty"`
 	MimeType    string `json:"mimeType,omitempty"`
 	Size        int64  `json:"size,omitempty"`
+	// Namespace is the runvm:// grouping key this resource belongs to (see
+	// internal/namespace.Key): a reserved head for system paths, "files:user"
+	// or "files:artifact" for files, and "screenshot"/"pdf" for functional
+	// entries. It lets clients group the catalog by namespace.
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // PromptArgument is one named parameter of a prompt.
@@ -85,9 +92,19 @@ func (s *Server) allResources() []Resource {
 func (s *Server) listResources() any {
 	entries := make([]resourceEntry, 0)
 	for _, r := range s.allResources() {
-		entries = append(entries, resourceEntry{URI: r.URI, Name: r.Name, Description: r.Description, MimeType: r.MimeType, Size: r.Size})
+		entries = append(entries, resourceEntry{URI: r.URI, Name: r.Name, Description: r.Description, MimeType: r.MimeType, Size: r.Size, Namespace: namespaceKey(r.URI)})
 	}
-	return map[string]any{"resources": entries}
+	return map[string]any{"resources": entries, "namespaces": namespace.Overview()}
+}
+
+// namespaceKey returns the grouping key for a resource URI, or "" when it is
+// not a recognised runvm:// URI.
+func namespaceKey(uri string) string {
+	p, ok := namespace.Parse(uri)
+	if !ok {
+		return ""
+	}
+	return namespace.Key(p)
 }
 
 func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any, *RPCError) {
@@ -97,6 +114,10 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, rpcErrorf(CodeInvalidParams, "resources/read: %v", err)
 	}
+	// The legacy files/<path> form is an alias for files/user/<path>; rewrite
+	// it before matching so a client that only knows the short form (which
+	// runvm_upload/runvm_write still return) keeps reading the same file.
+	p.URI = canonicalReadURI(p.URI)
 	for _, r := range s.allResources() {
 		if r.URI != p.URI {
 			continue
@@ -129,6 +150,21 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 		}
 	}
 	return nil, rpcErrorf(CodeInvalidParams, "resources/read: unknown uri %q", p.URI)
+}
+
+// canonicalReadURI normalises a files-family URI before resources/read matches
+// it: the legacy files/<path> form resolves to files/user/<path>. Non-files
+// URIs pass through unchanged.
+func canonicalReadURI(uri string) string {
+	p, ok := namespace.Parse(uri)
+	if !ok {
+		return uri
+	}
+	sub, path, ok := namespace.ResolveFiles(p)
+	if !ok {
+		return uri
+	}
+	return namespace.CanonicalFilesURI(sub, path)
 }
 
 func (s *Server) promptByName(name string) (Prompt, bool) {

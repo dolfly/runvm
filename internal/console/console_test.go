@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -171,7 +172,7 @@ func TestConsoleUploadThenListAndRead(t *testing.T) {
 	found := false
 	for _, item := range list["resources"].([]any) {
 		entry := item.(map[string]any)
-		if entry["uri"] == "runvm://files/docs/hello.txt" {
+		if entry["uri"] == "runvm://files/user/docs/hello.txt" {
 			found = true
 			if entry["writable"] != true {
 				t.Errorf("writable flag = %v", entry["writable"])
@@ -182,6 +183,7 @@ func TestConsoleUploadThenListAndRead(t *testing.T) {
 		t.Fatalf("uploaded resource missing from list: %v", list)
 	}
 
+	// The legacy short form still reads the same file (contract not broken).
 	_, read := doReq(t, http.MethodGet, ts.URL+"/api/resources/read?uri=runvm%3A%2F%2Ffiles%2Fdocs%2Fhello.txt", cookie, nil, "")
 	if read["text"] != "hello console" {
 		t.Fatalf("read text = %q", read["text"])
@@ -416,16 +418,16 @@ func TestResourceListCarriesSha256AndModTime(t *testing.T) {
 	found := false
 	for _, item := range list["resources"].([]any) {
 		entry := item.(map[string]any)
-		if entry["uri"] != "runvm://files/docs/report.json" {
+		if entry["uri"] != "runvm://files/user/docs/report.json" {
 			continue
 		}
 		found = true
 		if entry["writable"] != true {
 			t.Errorf("writable = %v", entry["writable"])
 		}
-		// `name` must be the relative path, not the MCP display label
-		// "Resource docs/report.json": the console file browser treats name as
-		// the path (DO-143 QA regression).
+		// `name` must be the store-relative path, not the MCP display label
+		// "Resource docs/report.json": the console file browser treats name
+		// as the path (DO-143 QA regression).
 		if entry["name"] != "docs/report.json" {
 			t.Errorf("name = %q, want %q", entry["name"], "docs/report.json")
 		}
@@ -439,6 +441,41 @@ func TestResourceListCarriesSha256AndModTime(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("file entry missing from list: %v", list)
+	}
+}
+
+func TestResourceNamespacesGrouped(t *testing.T) {
+	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "p")
+
+	_, list := doReq(t, http.MethodGet, ts.URL+"/api/resources", cookie, nil, "")
+	namespaces, ok := list["namespaces"].([]any)
+	if !ok {
+		t.Fatalf("/api/resources has no namespaces grouping: %v", list)
+	}
+	seen := map[string]bool{}
+	for _, item := range namespaces {
+		entry := item.(map[string]any)
+		seen[entry["name"].(string)] = true
+		if entry["writable"] != false {
+			t.Errorf("system namespace %v writable = %v, want false", entry["name"], entry["writable"])
+		}
+	}
+	for _, want := range []string{"status", "resources", "monitor", "sessions", "profiles", "tools", "flags", "gpu"} {
+		if !seen[want] {
+			t.Errorf("namespaces missing reserved path %q: %v", want, seen)
+		}
+	}
+
+	// Each reserved path is readable and returns structured JSON.
+	for _, uri := range []string{"runvm://gpu", "runvm://monitor", "runvm://sessions", "runvm://flags", "runvm://resources"} {
+		_, read := doReq(t, http.MethodGet, ts.URL+"/api/resources/read?uri="+url.QueryEscape(uri), cookie, nil, "")
+		if read["text"] == nil && read["blob"] == nil {
+			t.Errorf("read %s returned no content: %v", uri, read)
+		}
+		if _, isErr := read["error"]; isErr {
+			t.Errorf("read %s errored: %v", uri, read)
+		}
 	}
 }
 
