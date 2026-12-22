@@ -81,24 +81,43 @@ func TestUploadListRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 1 {
-		t.Fatalf("List len = %d, want 1", len(list))
+	// List returns the directory too, so an empty or directory-only subtree is
+	// visible in the console file browser (DO-718).
+	if len(list) != 2 {
+		t.Fatalf("List len = %d, want 2 (dir + file)", len(list))
 	}
-	if list[0].URI != "runvm://files/sub/payload.bin" {
-		t.Errorf("listed URI = %q", list[0].URI)
+	var dirEntry, fileEntry *Meta
+	for i := range list {
+		if list[i].Dir {
+			dirEntry = &list[i]
+		} else {
+			fileEntry = &list[i]
+		}
 	}
-	if list[0].Size != 4 {
-		t.Errorf("listed Size = %d", list[0].Size)
+	if dirEntry == nil || dirEntry.Name != "sub" {
+		t.Errorf("dir entry = %v, want Name \"sub\"", dirEntry)
 	}
-	if list[0].ModTime.IsZero() {
+	if dirEntry.ModTime.IsZero() {
+		t.Error("dir entry ModTime zero")
+	}
+	if fileEntry == nil {
+		t.Fatal("file entry missing")
+	}
+	if fileEntry.URI != "runvm://files/sub/payload.bin" {
+		t.Errorf("listed URI = %q", fileEntry.URI)
+	}
+	if fileEntry.Size != 4 {
+		t.Errorf("listed Size = %d", fileEntry.Size)
+	}
+	if fileEntry.ModTime.IsZero() {
 		t.Error("listed ModTime zero")
 	}
 	// Listing must carry the sha256 the console file-info view shows.
-	if len(list[0].Sha256) != 64 {
-		t.Errorf("listed Sha256 = %q, want 64 hex chars", list[0].Sha256)
+	if len(fileEntry.Sha256) != 64 {
+		t.Errorf("listed Sha256 = %q, want 64 hex chars", fileEntry.Sha256)
 	}
-	if list[0].Sha256 != m.Sha256 {
-		t.Errorf("listed Sha256 = %q, want %q (upload result)", list[0].Sha256, m.Sha256)
+	if fileEntry.Sha256 != m.Sha256 {
+		t.Errorf("listed Sha256 = %q, want %q (upload result)", fileEntry.Sha256, m.Sha256)
 	}
 
 	got, err := s.Read("sub/payload.bin")
@@ -320,6 +339,61 @@ func TestParseSize(t *testing.T) {
 		if _, err := ParseSize(bad); err == nil {
 			t.Errorf("ParseSize(%q) = nil error, want error", bad)
 		}
+	}
+}
+
+func TestMkdir(t *testing.T) {
+	s := newStore(t)
+	// Multi-level creation.
+	if err := s.Mkdir("a/b/c"); err != nil {
+		t.Fatalf("Mkdir a/b/c: %v", err)
+	}
+	// Every created level is visible as a directory in List.
+	list, err := s.List()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, m := range list {
+		seen[m.Name] = m.Dir
+	}
+	for _, want := range []string{"a", "a/b", "a/b/c"} {
+		if !seen[want] {
+			t.Errorf("List missing dir %q (list: %v)", want, list)
+		}
+	}
+	// Idempotent.
+	if err := s.Mkdir("a/b/c"); err != nil {
+		t.Fatalf("Mkdir again: %v", err)
+	}
+	// Traversal and absolute paths are refused.
+	for _, bad := range []string{"../x", "/abs", "a/../../x"} {
+		if err := s.Mkdir(bad); !errors.Is(err, ErrTraversal) {
+			t.Errorf("Mkdir(%q) = %v, want ErrTraversal", bad, err)
+		}
+	}
+	// A file at the same path is not overwritten by a directory.
+	if _, err := s.Write("f.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Mkdir("f.txt"); err == nil {
+		t.Error("Mkdir over a file = nil error, want error")
+	}
+}
+
+func TestMkdirSymlinkEscapeRejected(t *testing.T) {
+	s := newStore(t)
+	outside := t.TempDir()
+	// A symlink inside the root pointing at an outside directory.
+	if err := os.Symlink(outside, filepath.Join(s.root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// Mkdir through it must be refused, not followed.
+	if err := s.Mkdir("link/sub"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Mkdir through symlink dir err = %v, want ErrTraversal", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "sub")); err == nil {
+		t.Error("Mkdir created a directory outside the root via a symlink")
 	}
 }
 

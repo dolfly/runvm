@@ -115,6 +115,127 @@ test("file browser previews, edits and saves json; rejects invalid json", async 
   expect(readback.text).toBe('{"hello":"world","edited":true}');
 });
 
+test("json tree: collapsed nodes re-expand at any depth (DO-718)", async ({ page }) => {
+  await login(page);
+  // Seed a deeply nested json file through the write API.
+  await page.evaluate(async () => {
+    await fetch("/api/resources/file", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "docs/nested.json",
+        content: JSON.stringify({ a: { b: { c: { d: { e: 1 } } } } }),
+      }),
+    });
+  });
+  await page.goto("/resources/files");
+  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
+  await page.locator(".files-list-body tr", { hasText: "nested.json" }).click();
+  await expect(page.locator(".json-tree")).toBeVisible();
+
+  // The third level (b, depth 2) starts collapsed: its child key "c" is
+  // rendered but hidden.
+  const cKey = page.locator(".json-tree .jk", { hasText: "c" }).first();
+  const dKey = page.locator(".json-tree .jk", { hasText: "d" }).first();
+  const bHeader = page.locator(".json-tree .jline", { has: page.locator(".jk", { hasText: "b" }) }).first();
+  const cHeader = page.locator(".json-tree .jline", { has: page.locator(".jk", { hasText: "c" }) }).first();
+  await expect(cKey).toBeHidden();
+
+  // Clicking b's header expands it and reveals the nested key.
+  await bHeader.click();
+  await expect(cKey).toBeVisible();
+
+  // Deeper levels toggle too: c (depth 3) is still collapsed, expand it → d.
+  await expect(dKey).toBeHidden();
+  await cHeader.click();
+  await expect(dKey).toBeVisible();
+
+  // Re-expansion works repeatedly: collapse b, then expand it again.
+  await bHeader.click();
+  await expect(cKey).toBeHidden();
+  await bHeader.click();
+  await expect(cKey).toBeVisible();
+});
+
+test("file browser: new folder, search filter, and icon/list view toggle", async ({ page }) => {
+  await login(page);
+  await page.goto("/resources/files");
+
+  // Create a multi-level folder.
+  await page.locator(".files-list-pane .editor-bar button", { hasText: "新建文件夹" }).click();
+  await page.locator(".dialog input").fill("a/b/c");
+  await page.locator(".dialog button", { hasText: "创建" }).click();
+  await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
+  await expect(page.locator(".files-list-body")).toContainText("a");
+
+  // The multi-level directory is navigable.
+  await page.locator(".files-list-body tr", { hasText: "a" }).click();
+  await expect(page.locator(".files-list-body")).toContainText("b");
+  await page.locator(".files-list-body tr", { hasText: "b" }).click();
+  await expect(page.locator(".files-list-body")).toContainText("c");
+
+  // Search filters by name.
+  await page.locator(".files-list-pane .editor-bar .search input").fill("zzz-no-match");
+  await expect(page.locator(".files-list-body")).toContainText("无结果");
+  await page.locator(".files-list-pane .editor-bar .search input").fill("c");
+  await expect(page.locator(".files-list-body")).toContainText("c");
+
+  // Icon view persists in the URL query and renders the grid; back to list.
+  await page.locator(".files-list-pane .segmented button", { hasText: "图标" }).click();
+  await expect(page).toHaveURL(/view=icons/);
+  await expect(page.locator(".files-icons")).toBeVisible();
+  await page.locator(".files-list-pane .segmented button", { hasText: "列表" }).click();
+  await expect(page).toHaveURL(/view=list/);
+  await expect(page.locator(".files-icons")).toHaveCount(0);
+});
+
+test("icon view survives navigation into a subdirectory (DO-718 regression)", async ({ page }) => {
+  await login(page);
+  await page.goto("/resources/files?view=icons");
+  await expect(page.locator(".files-icons")).toBeVisible();
+
+  // Enter a folder while in icon view: the view must be preserved.
+  await page.locator(".file-icon", { hasText: "docs" }).click();
+  await expect(page).toHaveURL(/view=icons/);
+  await expect(page.locator(".files-icons")).toBeVisible();
+
+  // Selecting a file also keeps the icon view.
+  await page.locator(".file-icon", { hasText: "e2e.json" }).click();
+  await expect(page).toHaveURL(/view=icons/);
+  await expect(page.locator(".files-icons")).toBeVisible();
+});
+
+test("file browser: archive preview lists, reads and extracts (gz)", async ({ page }) => {
+  await login(page);
+  // Seed a gzip archive through the upload API (gzip produced in-process).
+  await page.evaluate(async () => {
+    const data = new TextEncoder().encode("archived content");
+    const stream = new CompressionStream("gzip");
+    const writer = stream.writable.getWriter();
+    void writer.write(data);
+    void writer.close();
+    const buf = await new Response(stream.readable).arrayBuffer();
+    const fd = new FormData();
+    fd.append("file", new Blob([buf]), "notes.txt.gz");
+    fd.append("target", "docs/notes.txt.gz");
+    await fetch("/api/upload", { method: "POST", body: fd });
+  });
+
+  await page.goto("/resources/files");
+  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
+  await page.locator(".files-list-body tr", { hasText: "notes.txt.gz" }).click();
+
+  // Two-column preview: left lists the member, right shows its content.
+  await expect(page.locator(".archive-split")).toBeVisible();
+  await expect(page.locator(".archive-list")).toContainText("notes.txt");
+  await expect(page.locator(".archive-view")).toContainText("archived content");
+
+  // Extract into the current directory (docs/).
+  await page.locator(".files-view-pane .editor-bar button", { hasText: "解压到当前目录" }).click();
+  await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
+  await expect(page.locator(".files-list-body")).toContainText("notes.txt");
+});
+
 test("deep link login returns to the original path", async ({ page }) => {
   // Visit a deep link while logged out; after signing in the user must land
   // back on that path (§7.1), not on /.

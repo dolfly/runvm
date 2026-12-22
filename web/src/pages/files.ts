@@ -1,9 +1,9 @@
 import { el, clear, append } from "../dom";
-import { api, ResourceEntry, NamespaceEntry, blobURL } from "../api";
+import { api, ResourceEntry, NamespaceEntry, ArchiveEntry, blobURL } from "../api";
 import { t, tn } from "../i18n";
 import { fmtBytes, fmtTimeShort, shaPrefix } from "../format";
 import { go } from "../router";
-import { jsonTree, emptyState, errorState, pill, toast, confirmDialog } from "../ui";
+import { jsonTree, emptyState, errorState, pill, toast, confirmDialog, dialog } from "../ui";
 import { renderMarkdown } from "../markdown";
 
 type Kind = "image" | "json" | "md" | "text" | "other";
@@ -18,6 +18,29 @@ interface Tree {
 
 const USER_ROOT = "user";
 const RES_ROOT = "resources";
+
+const ARCHIVE_EXTS = [".zip", ".tar.gz", ".tgz", ".gz"];
+
+function isArchiveEntry(entry: ResourceEntry): boolean {
+  const n = (entry.name || "").toLowerCase();
+  return ARCHIVE_EXTS.some((e) => n.endsWith(e));
+}
+
+function classify(name: string, mime: string): Kind {
+  const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+  const IMG = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
+  const TEXT = ["txt", "log", "yaml", "yml", "toml", "csv", "ini", "conf", "go", "js", "css", "html", "sh"];
+  if (mime.startsWith("image/") || IMG.includes(ext)) return "image";
+  if (mime === "application/json" || ext === "json") return "json";
+  if (ext === "md" || ext === "markdown") return "md";
+  if (mime.startsWith("text/") || TEXT.includes(ext)) return "text";
+  return "other";
+}
+
+function extOfName(name: string): string {
+  const i = name.lastIndexOf(".");
+  return i >= 0 ? name.slice(i + 1).toLowerCase() : "file";
+}
 
 export function renderFiles(): HTMLElement {
   const root = el("div", { class: "files-layout" });
@@ -35,15 +58,34 @@ export function renderFiles(): HTMLElement {
   const treeEl = el("div", { class: "file-tree" });
   treePane.appendChild(treeEl);
 
-  // list pane toolbar + table
+  // View and search state. View survives navigation (it lives in the URL
+  // query); search is transient.
+  let view: "list" | "icons" = new URLSearchParams(window.location.search).get("view") === "icons" ? "icons" : "list";
+  let query = "";
+
+  // list pane toolbar: navigation, search, view toggle, new folder, upload
   const listBar = el("div", { class: "editor-bar" });
   const upBtn = el("button", { class: "btn icon sm", title: ".." }, "↑");
   const crumb = el("div", { class: "files-crumb mono" });
+  const searchInput = el("input", { type: "text", class: "input mono", placeholder: t("files.search_placeholder"), value: query }) as HTMLInputElement;
+  const searchBox = el("div", { class: "search sm" },
+    el("span", { class: "ic" }, "⌕"),
+    searchInput,
+  );
+  const viewSeg = el("div", { class: "segmented", title: t("files.view_title") });
+  const viewListBtn = el("button", { class: view === "list" ? "active" : "" }, t("files.view_list"));
+  const viewIconsBtn = el("button", { class: view === "icons" ? "active" : "" }, t("files.view_icons"));
+  viewSeg.appendChild(viewListBtn);
+  viewSeg.appendChild(viewIconsBtn);
+  const newFolderBtn = el("button", { class: "btn ghost sm" }, t("files.new_folder"));
   const uploadBtn = el("button", { class: "btn primary sm" }, "↑ " + t("action.upload"));
   const fileInput = el("input", { type: "file", multiple: "true", style: "display:none" });
   listBar.appendChild(upBtn);
   listBar.appendChild(crumb);
   listBar.appendChild(el("span", { class: "spacer" }));
+  listBar.appendChild(searchBox);
+  listBar.appendChild(viewSeg);
+  listBar.appendChild(newFolderBtn);
   listBar.appendChild(uploadBtn);
   listBar.appendChild(fileInput);
   listPane.appendChild(listBar);
@@ -68,6 +110,8 @@ export function renderFiles(): HTMLElement {
   let editContent = "";
   let editKind: Kind = "text";
   let statePill: HTMLElement | null = null;
+  let archiveName: string | null = null;
+  let archiveSelected: string | null = null;
 
   // --- data / navigation ---
 
@@ -102,18 +146,16 @@ export function renderFiles(): HTMLElement {
     };
     for (const f of filesUnder(rootName)) {
       const name = f.name || "";
-      const segs = name.split("/");
+      const segs = name.split("/").filter(Boolean);
       let cur = roots;
       let acc = "";
       segs.forEach((seg, i) => {
         acc = acc ? `${acc}/${seg}` : seg;
         const full = `${rootName}/${acc}`;
         const isLast = i === segs.length - 1;
-        if (isLast) ensure(cur, seg, full, false, f.uri);
-        else {
-          const d = ensure(cur, seg, full, true);
-          cur = d.children;
-        }
+        const isDir = f.dir === true || !isLast;
+        if (isDir) cur = ensure(cur, seg, full, true).children;
+        else ensure(cur, seg, full, false, f.uri);
       });
     }
     const sortNodes = (nodes: Tree[]) => {
@@ -148,6 +190,8 @@ export function renderFiles(): HTMLElement {
     selected = null;
     editing = false;
     dirty = false;
+    archiveName = null;
+    archiveSelected = null;
     renderTree();
     renderList();
     void renderView();
@@ -185,7 +229,14 @@ export function renderFiles(): HTMLElement {
     cwd = dir;
     selectedSystem = null;
     selected = null;
-    go(`/resources/files?path=${encodeURIComponent(dir)}`);
+    archiveName = null;
+    archiveSelected = null;
+    // Keep the view (and any other query params) so icon/list survives
+    // navigation; only path and file are rewritten.
+    const params = new URLSearchParams(window.location.search);
+    params.set("path", dir);
+    params.delete("file");
+    go(`/resources/files?${params.toString()}`);
     renderTree();
     renderList();
     renderCrumb();
@@ -197,10 +248,23 @@ export function renderFiles(): HTMLElement {
     selectedSystem = null;
     editing = false;
     dirty = false;
-    go(`/resources/files?path=${encodeURIComponent(cwd)}&file=${encodeURIComponent(uri)}`);
+    archiveName = null;
+    archiveSelected = null;
+    const params = new URLSearchParams(window.location.search);
+    params.set("path", cwd);
+    params.set("file", uri);
+    go(`/resources/files?${params.toString()}`);
     renderTree();
     renderList();
     void renderView();
+  }
+
+  function setView(v: "list" | "icons") {
+    if (v === view) return;
+    view = v;
+    const params = new URLSearchParams(window.location.search);
+    params.set("view", v);
+    go(`/resources/files?${params.toString()}`);
   }
 
   function renderCrumb() {
@@ -230,8 +294,17 @@ export function renderFiles(): HTMLElement {
       const rest = rel ? (name.startsWith(prefix) ? name.slice(prefix.length) : null) : name;
       if (rest === null || rest === "") continue;
       const i = rest.indexOf("/");
-      if (i >= 0) dirs.add(rest.slice(0, i));
-      else direct.push(f);
+      if (i >= 0) {
+        dirs.add(rest.slice(0, i));
+        continue;
+      }
+      // An explicit directory entry (Mkdir) is a direct child directory, not
+      // a file.
+      if (f.dir === true) {
+        dirs.add(rest);
+        continue;
+      }
+      direct.push(f);
     }
     return { dirs: [...dirs].sort(), files: direct };
   }
@@ -240,14 +313,22 @@ export function renderFiles(): HTMLElement {
     listBody.replaceChildren();
     const inUser = currentRoot() === USER_ROOT;
     uploadBtn.style.display = inUser ? "" : "none";
+    newFolderBtn.style.display = inUser ? "" : "none";
 
     if (cwd === "") {
       listBody.appendChild(emptyState("▤", t("nav.resources"), t("files.pick_namespace")));
       return;
     }
     const { dirs, files: direct } = directChildren();
-    if (!dirs.length && !direct.length) {
-      if (inUser) {
+    const q = query.trim().toLowerCase();
+    const dirsFiltered = q ? dirs.filter((d) => d.toLowerCase().includes(q)) : dirs;
+    const filesFiltered = q ? direct.filter((f) => (f.name || "").toLowerCase().includes(q)) : direct;
+    const total = dirsFiltered.length + filesFiltered.length;
+
+    if (!total) {
+      if (q) {
+        listBody.appendChild(emptyState("⌕", t("empty.search.title"), t("empty.search.desc")));
+      } else if (inUser) {
         listBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc"),
           el("button", { class: "btn ghost sm", onclick: () => fileInput.click() }, t("empty.upload_action"))));
       } else {
@@ -255,6 +336,16 @@ export function renderFiles(): HTMLElement {
       }
       return;
     }
+
+    if (view === "icons") {
+      renderIconList(dirsFiltered, filesFiltered);
+    } else {
+      renderTableList(dirsFiltered, filesFiltered);
+    }
+    listBody.appendChild(el("div", { class: "files-count mono" }, tn("unit.items", total)));
+  }
+
+  function renderTableList(dirs: string[], files: ResourceEntry[]) {
     const table = el("table", { class: "table" });
     table.appendChild(el("thead", {}, el("tr", {},
       el("th", {}, t("table.col.name")), el("th", { class: "num" }, t("table.col.size")), el("th", {}, t("table.col.modified")),
@@ -269,7 +360,7 @@ export function renderFiles(): HTMLElement {
       row.addEventListener("click", () => setCwd(`${cwd}/${d}`));
       tbody.appendChild(row);
     }
-    for (const f of direct) {
+    for (const f of files) {
       const row = el("tr", { class: selected === f.uri ? "selected" : "" });
       row.appendChild(el("td", { class: "mono" }, (f.name || "").split("/").pop() || f.name || ""));
       row.appendChild(el("td", { class: "num" }, fmtBytes(f.size || 0)));
@@ -280,22 +371,43 @@ export function renderFiles(): HTMLElement {
     }
     table.appendChild(tbody);
     listBody.appendChild(table);
-    listBody.appendChild(el("div", { class: "files-count mono" }, tn("unit.items", dirs.length + direct.length)));
+  }
+
+  function renderIconList(dirs: string[], files: ResourceEntry[]) {
+    const grid = el("div", { class: "files-icons" });
+    for (const d of dirs) {
+      const cell = el("div", { class: "file-icon" });
+      cell.appendChild(el("div", { class: "file-icon-glyph" }, "▸"));
+      cell.appendChild(el("div", { class: "file-icon-name mono" }, d));
+      cell.title = d + "/";
+      cell.addEventListener("click", () => setCwd(`${cwd}/${d}`));
+      grid.appendChild(cell);
+    }
+    for (const f of files) {
+      const cell = el("div", { class: "file-icon" });
+      cell.appendChild(el("div", { class: "file-icon-glyph" }, glyphFor(f)));
+      cell.appendChild(el("div", { class: "file-icon-name mono" }, (f.name || "").split("/").pop() || f.name || ""));
+      cell.title = f.name || "";
+      cell.addEventListener("click", () => select(f.uri));
+      grid.appendChild(cell);
+    }
+    listBody.appendChild(grid);
+  }
+
+  function glyphFor(entry: ResourceEntry): string {
+    switch (kindOf(entry)) {
+      case "image": return "▣";
+      case "json": return "{ }";
+      case "md": return "¶";
+      case "text": return "≡";
+      default: return "▤";
+    }
   }
 
   // --- view / edit ---
 
   function kindOf(entry: ResourceEntry): Kind {
-    const name = entry.name || "";
-    const mime = entry.mimeType || "";
-    const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
-    const IMG = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "svg"];
-    const TEXT = ["txt", "log", "yaml", "yml", "toml", "csv", "ini", "conf", "go", "js", "css", "html", "sh"];
-    if (mime.startsWith("image/") || IMG.includes(ext)) return "image";
-    if (mime === "application/json" || ext === "json") return "json";
-    if (ext === "md" || ext === "markdown") return "md";
-    if (mime.startsWith("text/") || TEXT.includes(ext)) return "text";
-    return "other";
+    return classify(entry.name || "", entry.mimeType || "");
   }
 
   async function renderView() {
@@ -317,6 +429,11 @@ export function renderFiles(): HTMLElement {
     }
     const kind = kindOf(entry);
     editKind = kind;
+
+    if (isArchiveEntry(entry)) {
+      await renderArchive(entry);
+      return;
+    }
 
     // header bar
     viewBar.appendChild(el("span", { class: "mono" }, entry.name || ""));
@@ -431,10 +548,175 @@ export function renderFiles(): HTMLElement {
     );
   }
 
+  async function renderArchive(entry: ResourceEntry) {
+    const writable = entry.writable === true;
+    archiveName = entry.name || "";
+
+    viewBar.appendChild(el("span", { class: "mono" }, entry.name || ""));
+    viewBar.appendChild(pill("neutral", extLabel(entry), { mono: true }));
+    statePill = pill(writable ? "ok" : "outline", writable ? t("state.writable") : t("state.readonly"), { dot: writable ? "ok" : undefined });
+    viewBar.appendChild(statePill);
+    viewBar.appendChild(el("span", { class: "spacer" }));
+    if (writable && currentRoot() === USER_ROOT) {
+      viewBar.appendChild(el("button", { class: "btn primary sm", onclick: () => void extractArchive(entry) }, t("files.extract")));
+    }
+
+    let entries: ArchiveEntry[] = [];
+    try {
+      const r = await api.archiveList(entry.name || "");
+      entries = r.entries || [];
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      viewBody.appendChild(errorState(t("error.load_failed"), msg));
+      return;
+    }
+    if (!archiveSelected || !entries.some((x) => x.name === archiveSelected)) {
+      archiveSelected = (entries.find((x) => !x.dir) || entries[0])?.name ?? null;
+    }
+
+    const split = el("div", { class: "archive-split" });
+    const left = el("div", { class: "archive-list" });
+    const right = el("div", { class: "archive-view" });
+    split.appendChild(left);
+    split.appendChild(right);
+
+    left.appendChild(el("div", { class: "editor-bar" }, el("span", { class: "mute" }, tn("unit.items", entries.length))));
+    const lbody = el("div", { class: "archive-list-body" });
+    const table = el("table", { class: "table" });
+    table.appendChild(el("thead", {}, el("tr", {},
+      el("th", {}, t("table.col.name")), el("th", { class: "num" }, t("table.col.size")), el("th", {}, t("table.col.type")),
+    )));
+    const tbody = el("tbody");
+    const rows: { tr: HTMLElement; name: string }[] = [];
+    for (const e of entries) {
+      const row = el("tr", { class: archiveSelected === e.name ? "selected" : "" });
+      row.appendChild(el("td", { class: "mono" }, (e.dir ? "▸ " : "") + e.name));
+      row.appendChild(el("td", { class: "num" }, e.dir ? "—" : fmtBytes(e.size)));
+      row.appendChild(el("td", {}, e.dir ? t("files.dir_type") : extOfName(e.name)));
+      row.style.cursor = "pointer";
+      row.addEventListener("click", () => {
+        archiveSelected = e.name;
+        for (const r of rows) r.tr.className = r.name === archiveSelected ? "selected" : "";
+        void renderArchiveEntry(right, e);
+      });
+      rows.push({ tr: row, name: e.name });
+      tbody.appendChild(row);
+    }
+    table.appendChild(tbody);
+    lbody.appendChild(table);
+    left.appendChild(lbody);
+
+    viewBody.appendChild(split);
+    await renderArchiveEntry(right, entries.find((x) => x.name === archiveSelected) ?? null);
+  }
+
+  async function renderArchiveEntry(right: HTMLElement, e: ArchiveEntry | null) {
+    clear(right);
+    if (!e) {
+      right.appendChild(emptyState("▤", t("empty.files.title"), t("files.pick_entry")));
+      return;
+    }
+    if (e.dir) {
+      right.appendChild(emptyState("▸", e.name + "/", t("files.dir_type")));
+      return;
+    }
+    try {
+      const r = await api.archiveRead(archiveName || "", e.name);
+      const kind = classify(e.name, r.mimeType || "");
+      if (kind === "image") {
+        if (r.blob) {
+          const holder = el("div", { class: "img-preview" });
+          holder.appendChild(el("img", { src: blobURL(r.blob, r.mimeType || "image/png"), decoding: "async" }));
+          right.appendChild(holder);
+        }
+      } else if (kind === "json") {
+        try {
+          right.appendChild(jsonTree(JSON.parse(r.text ?? "")));
+        } catch {
+          right.appendChild(el("pre", { class: "codeblock" }, r.text ?? ""));
+        }
+      } else if (kind === "md") {
+        const prose = el("div", { class: "prose" });
+        prose.innerHTML = renderMarkdown(r.text ?? "");
+        right.appendChild(prose);
+      } else if (r.text != null) {
+        right.appendChild(el("pre", { class: "codeblock" }, r.text));
+      } else {
+        right.appendChild(binaryInfoBox(e.name, r.mimeType || "", r.size || 0));
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      right.appendChild(errorState(t("error.load_failed"), msg));
+    }
+  }
+
+  function binaryInfoBox(name: string, mime: string, size: number): HTMLElement {
+    const box = el("div", { class: "binary-info" });
+    const rows: [string, string][] = [
+      [t("table.col.name"), name],
+      [t("table.col.type"), mime || "—"],
+      [t("table.col.size"), fmtBytes(size)],
+    ];
+    for (const [k, v] of rows) {
+      box.appendChild(el("div", { class: "binary-row" },
+        el("span", { class: "mute" }, k), el("span", { class: "mono" }, v)));
+    }
+    return box;
+  }
+
+  async function extractArchive(entry: ResourceEntry) {
+    try {
+      const r = await api.archiveExtract(entry.name || "", relPath());
+      toast("ok", t("state.saved"), t("files.extracted_n", { n: r.extracted }));
+      archiveName = null;
+      archiveSelected = null;
+      await reload();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      toast("danger", t("error.save_failed"), msg);
+    }
+  }
+
+  function newFolder() {
+    if (currentRoot() !== USER_ROOT) {
+      toast("danger", t("files.drag_disabled"));
+      return;
+    }
+    const input = el("input", { class: "input mono", placeholder: t("files.new_folder_placeholder"), style: "width:100%;" }) as HTMLInputElement;
+    const result = new Promise<string | null>((resolve) => {
+      let done = false;
+      const d = dialog(t("files.new_folder_title"), input, [
+        el("button", { class: "btn ghost", onclick: () => finish(null) }, t("action.cancel")),
+        el("button", { class: "btn primary", onclick: () => finish(input.value.trim()) }, t("action.create")),
+      ]);
+      function finish(v: string | null) {
+        if (done) return;
+        done = true;
+        d.close();
+        resolve(v);
+      }
+      input.focus();
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") finish(input.value.trim());
+      });
+    });
+    void result.then(async (name) => {
+      if (!name) return;
+      const rel = relPath();
+      const target = rel ? `${rel}/${name}` : name;
+      try {
+        await api.mkdir(target);
+        toast("ok", t("state.saved"), `runvm://user/${target}`);
+        await reload();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        toast("danger", t("error.save_failed"), msg);
+      }
+    });
+  }
+
   function extLabel(entry: ResourceEntry): string {
-    const name = entry.name || "";
-    const i = name.lastIndexOf(".");
-    return i >= 0 ? name.slice(i + 1).toLowerCase() : "file";
+    return extOfName(entry.name || "");
   }
 
   function binaryInfo(entry: ResourceEntry): HTMLElement {
@@ -535,6 +817,18 @@ export function renderFiles(): HTMLElement {
     const rel = relPath();
     return rel ? `${rel}/${name}` : name;
   }
+
+  // --- toolbar actions: search, view toggle, new folder ---
+
+  searchInput.addEventListener("input", () => {
+    query = searchInput.value;
+    renderList();
+  });
+
+  viewListBtn.addEventListener("click", () => setView("list"));
+  viewIconsBtn.addEventListener("click", () => setView("icons"));
+
+  newFolderBtn.addEventListener("click", () => newFolder());
 
   uploadBtn.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", async () => {

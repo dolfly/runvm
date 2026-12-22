@@ -69,6 +69,18 @@ export const api = {
     if (target) fd.append("target", target);
     return req("POST", "/api/upload", fd);
   },
+  mkdir(name: string): Promise<any> {
+    return req("POST", "/api/resources/mkdir", { name });
+  },
+  archiveList(name: string): Promise<{ entries: ArchiveEntry[] }> {
+    return req("GET", `/api/archive/list?name=${encodeURIComponent(name)}`);
+  },
+  archiveRead(name: string, entry: string): Promise<{ name: string; size: number; mimeType: string; text?: string; blob?: string }> {
+    return req("GET", `/api/archive/read?name=${encodeURIComponent(name)}&entry=${encodeURIComponent(entry)}`);
+  },
+  archiveExtract(name: string, dest: string): Promise<{ extracted: number }> {
+    return req("POST", "/api/archive/extract", { name, dest });
+  },
   debugCatalog(): Promise<any> {
     return req("GET", "/api/debug/catalog");
   },
@@ -98,6 +110,14 @@ export interface ResourceEntry {
   namespace?: string;
   sha256?: string;
   mod_time?: string;
+  dir?: boolean;
+}
+
+// ArchiveEntry is one member of an archive, as listed by /api/archive/list.
+export interface ArchiveEntry {
+  name: string;
+  size: number;
+  dir?: boolean;
 }
 
 // NamespaceEntry is one top-level group in the resource browser tree: a file

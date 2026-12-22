@@ -645,6 +645,11 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 		}
 		out := make([]mcp.Resource, 0, len(metas))
 		for _, m := range metas {
+			if m.Dir {
+				// Directories are a file-browser concern, not a readable MCP
+				// resource.
+				continue
+			}
 			name := m.Name
 			out = append(out, mcp.Resource{
 				URI:         namespace.CanonicalURI(namespace.HeadUser, name),
@@ -680,6 +685,9 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 		}
 		out := make([]mcp.Resource, 0, len(metas))
 		for _, m := range metas {
+			if m.Dir {
+				continue
+			}
 			name := m.Name
 			out = append(out, mcp.Resource{
 				URI:         namespace.CanonicalURI(namespace.HeadResources, name),
