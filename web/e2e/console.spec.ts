@@ -249,6 +249,22 @@ test("deep link login returns to the original path", async ({ page }) => {
   await expect(page.locator(".files-layout")).toBeVisible();
 });
 
+test("login page renders the direction-A brand column and leaks no server readings", async ({ page }) => {
+  await page.goto("/");
+
+  // Direction-A layout: ink brand column (brand + one positioning line) beside
+  // the form column. No readout panel.
+  await expect(page.locator(".login-brand")).toBeVisible();
+  await expect(page.locator(".login-brandname")).toContainText("runvm");
+  await expect(page.locator(".login-col")).toBeVisible();
+  await expect(page.locator('input[autocomplete="username"]')).toBeVisible();
+  await expect(page.locator('input[type="password"]')).toBeVisible();
+
+  // Before login the page must not expose server details (version / go /
+  // backends / uptime), only the brand and one positioning line.
+  await expect(page.locator("body")).not.toContainText(/version|go1\.|backends|uptime/i);
+});
+
 test("read-only tool catalog has no edit affordance", async ({ page }) => {
   await login(page);
   await page.goto("/debug");
