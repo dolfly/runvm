@@ -57,6 +57,12 @@ type Options struct {
 	Store *resources.Store
 	// Status returns the live backend/session snapshot (runvm_status data).
 	Status func() (map[string]any, error)
+	// Flags returns the runvm://system/flags document (GET /api/flags). It may
+	// be nil, in which case the flags endpoints answer 503.
+	Flags func() (map[string]any, error)
+	// SetFlag applies a runtime-editable flag change (PUT /api/flags). It may
+	// be nil, in which case the write endpoint answers 503.
+	SetFlag func(name string, value json.RawMessage) (map[string]any, error)
 	// Username and Password are the console login credentials. The caller is
 	// responsible for generating a password when none is configured; no
 	// default password may be baked in.
@@ -71,6 +77,8 @@ type Handler struct {
 	server     *mcp.Server
 	store      *resources.Store
 	status     func() (map[string]any, error)
+	flags      func() (map[string]any, error)
+	setFlag    func(name string, value json.RawMessage) (map[string]any, error)
 	username   string
 	password   string
 	sessions   *sessionStore
@@ -83,6 +91,8 @@ func New(o Options) http.Handler {
 		server:     o.Server,
 		store:      o.Store,
 		status:     o.Status,
+		flags:      o.Flags,
+		setFlag:    o.SetFlag,
 		username:   o.Username,
 		password:   o.Password,
 		sessions:   newSessionStore(),
@@ -221,6 +231,10 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleDebugLint(w, r)
 	case r.URL.Path == "/api/debug" && r.Method == http.MethodPost:
 		h.handleDebug(w, r)
+	case r.URL.Path == "/api/flags" && r.Method == http.MethodGet:
+		h.handleFlagsList(w, r)
+	case r.URL.Path == "/api/flags" && r.Method == http.MethodPut:
+		h.handleFlagSet(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -332,6 +346,51 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+// handleFlagsList serves the runvm://system/flags document for the flags
+// page. It is the same live list the MCP resource returns, so the console and
+// the client can never disagree about a flag's value or boundary.
+func (h *Handler) handleFlagsList(w http.ResponseWriter, r *http.Request) {
+	if h.flags == nil {
+		http.Error(w, "flags unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	out, err := h.flags()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleFlagSet applies one runtime flag change. Only runtime-mutable flags
+// are accepted: a restart-required or locked flag (policy gate, credentials)
+// is refused with 400, so the console write path can never bypass the
+// security boundary the design document draws.
+func (h *Handler) handleFlagSet(w http.ResponseWriter, r *http.Request) {
+	if h.setFlag == nil {
+		http.Error(w, "flags are not configurable here", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name  string          `json:"name"`
+		Value json.RawMessage `json:"value"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.Name == "" || len(req.Value) == 0 {
+		http.Error(w, "missing name or value", http.StatusBadRequest)
+		return
+	}
+	flag, err := h.setFlag(req.Name, req.Value)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "flag": flag})
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the

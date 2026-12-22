@@ -10,6 +10,7 @@ import { renderTools } from "./pages/tools";
 import { renderScreenshots } from "./pages/screenshots";
 import { renderFiles } from "./pages/files";
 import { renderDebug } from "./pages/debug";
+import { renderFlags } from "./pages/flags";
 
 const app = document.getElementById("app")!;
 // Remove the first-paint skeleton now that the real shell is about to mount.
@@ -37,6 +38,7 @@ function renderTopbar(route: Route): HTMLElement {
     [t("nav.overview"), "/", "/"],
     [t("nav.resources"), "/resources", "/resources"],
     [t("nav.debug"), "/debug", "/debug"],
+    [t("nav.flags"), "/flags", "/flags"],
   ];
   for (const [label, href, r] of items) {
     const a = el("a", { href, class: route === r ? "active" : "" }, label);
@@ -101,6 +103,7 @@ function renderPage(route: Route): HTMLElement {
     case "/resources/screenshots": return renderScreenshots();
     case "/resources/files": return renderFiles();
     case "/debug": return renderDebug();
+    case "/flags": return renderFlags();
   }
 }
 

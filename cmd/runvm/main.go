@@ -174,11 +174,19 @@ func serveHTTP(args []string) {
 			consoleUser, consolePassword)
 	}
 
+	// Surface the console identity and the token in the flags catalog so the
+	// credential boundary is visible (never their values).
+	set.ConsoleUser = consoleUser
+	set.ConsolePasswordSet = true
+	set.TokenSet = *token != ""
+
 	handler := console.New(console.Options{
 		MCP:      mcpHandler,
 		Server:   server,
 		Store:    res,
 		Status:   func() (map[string]any, error) { return set.Status() },
+		Flags:    func() (map[string]any, error) { return set.Flags() },
+		SetFlag:  set.UpdateFlag,
 		Username: consoleUser,
 		Password: consolePassword,
 	})

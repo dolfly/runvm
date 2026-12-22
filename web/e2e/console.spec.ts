@@ -19,10 +19,11 @@ async function login(page: import("@playwright/test").Page) {
 test("three-section navigation renders and deep links work", async ({ page }) => {
   await login(page);
   const nav = page.locator(".nav a");
-  await expect(nav).toHaveCount(3);
+  await expect(nav).toHaveCount(4);
   await expect(nav.nth(0)).toHaveText("系统总览");
   await expect(nav.nth(1)).toHaveText("资源管理");
   await expect(nav.nth(2)).toHaveText("MCP调试");
+  await expect(nav.nth(3)).toHaveText("运行时参数");
 
   // overview page has backend cards
   await expect(page.locator(".backend-card")).toHaveCount(3);
@@ -35,6 +36,33 @@ test("three-section navigation renders and deep links work", async ({ page }) =>
   await page.goto("/debug");
   await expect(page.locator(".debug-layout")).toBeVisible();
   await expect(page.locator(".debug-conn .pill")).toHaveText("只读");
+
+  await page.goto("/flags");
+  await expect(page.locator(".flags-body table")).toBeVisible();
+});
+
+test("flags page lists flags and edits a runtime flag", async ({ page }) => {
+  await login(page);
+  await page.goto("/flags");
+  await expect(page.locator(".flags-body table")).toBeVisible();
+
+  // A runtime flag has an edit entry; a locked security gate does not.
+  const maxRow = page.locator(".flags-body tr", { hasText: "limits.max_sessions" });
+  await expect(maxRow.locator("button", { hasText: "编辑" })).toBeVisible();
+  const policyRow = page.locator(".flags-body tr", { hasText: "policy.default" });
+  await expect(policyRow.locator("button")).toHaveCount(0);
+
+  // Edit a runtime flag: the change must land in /api/status immediately.
+  await maxRow.locator("button", { hasText: "编辑" }).click();
+  await page.locator(".dialog input").fill("5");
+  await page.locator(".dialog button", { hasText: "确认" }).click();
+  await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
+
+  const status = await page.evaluate(async () => {
+    const r = await fetch("/api/status");
+    return await r.json();
+  });
+  expect(status.limits.max_sessions).toBe(5);
 });
 
 test("search hits tools and files", async ({ page }) => {
