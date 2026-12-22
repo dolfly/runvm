@@ -24,17 +24,19 @@ access to internals. Covered:
      extract to current dir.
   F. Decompression bomb: a >64MiB zeros gz is refused on read and on
      extract (ErrTooLarge) and leaves no partial output file behind.
-  G. Edge honesty checks (documented behavior, not necessarily failures):
+  G. Format / case edges (hardened after TO review):
        - zip bytes named *.gz are detected as zip by magic.
-       - gzip bytes named *.zip are treated as a bare gz; extract writes
-         the decompressed payload over the source name (same dir).
-       - an uppercase *.GZ bare-gz member name keeps its .GZ suffix, so
-         extraction into the same dir overwrites the source archive.
-  H. Mkdir through a symlink planted out-of-band: the lexical inside()
-     check does not resolve intermediate symlinks (Upload's prepareWrite
-     does) — Mkdir("link/x") with link -> outside creates outside/x.
-     Recorded as a finding; needs filesystem access to plant, so no
-     API-only exploit path exists.
+       - gzip bytes named *.zip are treated as a bare gz; extraction into
+         the same dir would overwrite the source and must be refused,
+         while extracting elsewhere works.
+       - an uppercase *.GZ member name strips the suffix case-
+         insensitively; extraction writes the de-suffixed file and the
+         source archive stays intact.
+  H. Mkdir through a symlink planted out-of-band must be refused:
+     Mkdir resolves the parent chain's real path (same discipline as
+     Upload's prepareWrite), so Mkdir("link/x") with link -> outside
+     fails and nothing is created outside. Planting the symlink needs
+     out-of-band FS access, so no API-only exploit path exists either way.
   I. Extract dest validation: dest ".." and absolute dest are refused.
   J. Non-archive / missing archive errors are clean 400s, no 5xx.
 
@@ -415,37 +417,41 @@ def run(srv):
     st, body = srv.api("GET", "/api/archive/list?name=weird.zip")
     entries = body.get("entries", [])
     ok_list = st == 200 and len(entries) == 1 and entries[0]["name"] == "weird.zip"
-    note("G2-gzip-named-zip", f"gzip bytes named .zip treated as bare gz; "
-                              f"member name keeps .zip ({entries}); extract into same "
-                              f"dir overwrites the source with decompressed content")
-    check("G2 gzip-in-.zip handled without crash/5xx", ok_list, f"st={st} {body}")
+    check("G2 gzip-in-.zip listed as bare gz", ok_list, f"st={st} {body}")
+    # member name keeps .zip, so extraction into the same dir would overwrite
+    # the source archive — the fix refuses it.
+    st, _ = srv.api("POST", "/api/archive/extract", {"name": "weird.zip", "dest": ""})
+    check("G2b self-overwriting gz extract refused", st == 400, f"st={st}")
+    with open(os.path.join(srv.resdir, "weird.zip"), "rb") as f:
+        check("G2c source archive intact after refused extract", f.read() == gzbytes)
+    # extracting to a different dir is fine
+    st, body = srv.api("POST", "/api/archive/extract", {"name": "weird.zip", "dest": "w"})
+    check("G2d gzip-in-.zip extracts to another dir",
+          st == 200 and body.get("extracted") == 1
+          and open(os.path.join(srv.resdir, "w/weird.zip"), "rb").read() == b"i am gzip",
+          f"st={st} {body}")
 
-    srv.upload("UPPER.GZ", gzip.compress(b"upper case ext"), "UPPER.GZ")
+    up_gz = gzip.compress(b"upper case ext")
+    srv.upload("UPPER.GZ", up_gz, "UPPER.GZ")
     st, body = srv.api("GET", "/api/archive/list?name=UPPER.GZ")
     entries = body.get("entries", [])
-    note("G3-uppercase-gz", f"bare-gz member name for UPPER.GZ is "
-                            f"{entries[0]['name'] if entries else '?'} (.GZ not stripped "
-                            f"case-insensitively); extracting into the same dir "
-                            f"overwrites the archive with its own payload")
-    before = os.path.getsize(os.path.join(srv.resdir, "UPPER.GZ"))
-    srv.api("POST", "/api/archive/extract", {"name": "UPPER.GZ", "dest": ""})
+    check("G3 uppercase .GZ member strips suffix case-insensitively",
+          st == 200 and len(entries) == 1 and entries[0]["name"] == "UPPER",
+          f"st={st} {entries}")
+    st, body = srv.api("POST", "/api/archive/extract", {"name": "UPPER.GZ", "dest": ""})
+    check("G3b uppercase .GZ extract writes de-suffixed name",
+          st == 200 and open(os.path.join(srv.resdir, "UPPER"), "rb").read() == b"upper case ext",
+          f"st={st} {body}")
     with open(os.path.join(srv.resdir, "UPPER.GZ"), "rb") as f:
-        content = f.read()
-    check("G3 uppercase .GZ extract documents overwrite-source edge",
-          content == b"upper case ext",
-          f"before={before} after={content!r}")
+        check("G3c source archive intact", f.read() == up_gz)
 
     # ---------------- H. planted-symlink mkdir ----------------
     link = os.path.join(srv.resdir, "link")
     os.symlink(srv.outside, link)
     st, body = srv.api("POST", "/api/resources/mkdir", {"name": "link/esc"})
     escaped = os.path.isdir(os.path.join(srv.outside, "esc"))
-    note("H-symlink-mkdir", f"Mkdir through planted symlink: st={st}, "
-                            f"escaped outside root: {escaped} (lexical inside() only; "
-                            f"Upload's prepareWrite resolves symlinks, Mkdir does not). "
-                            f"Planting the symlink needs out-of-band FS access.")
-    check("H symlink-intermediate mkdir escape documented", escaped,
-          f"st={st} escaped={escaped}")
+    check("H mkdir through planted symlink refused (prepareWrite discipline)",
+          st == 400 and not escaped, f"st={st} escaped={escaped} {body}")
     # contrast: Upload through the same symlink must be refused
     st, body = srv.upload("link/via-upload.txt", b"x", "via-upload.txt")
     check("H2 upload through same symlink refused (prepareWrite resolves)",
