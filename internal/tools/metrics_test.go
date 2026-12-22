@@ -62,6 +62,50 @@ func TestMetricsCounters(t *testing.T) {
 	}
 }
 
+// TestMetricsReclaimedCounter covers the DO-717 "累计回收" KPI semantics: the
+// monitor reclaimed value is a monotonic counter fed by recordReclaim, so it
+// keeps counting past the 200-entry history cap.
+func TestMetricsReclaimedCounter(t *testing.T) {
+	_, set := New("test", Limits{})
+
+	if m := set.monitorData(); m["reclaimed"] != int64(0) {
+		t.Fatalf("fresh reclaimed = %v, want 0", m["reclaimed"])
+	}
+
+	set.recordReclaim("h5", "h5-1", "idle")
+	set.recordReclaim("android", "android-1", "close_all")
+
+	if m := set.monitorData(); m["reclaimed"] != int64(2) {
+		t.Fatalf("reclaimed after two reclaims = %v, want 2", m["reclaimed"])
+	}
+	if got := len(set.reclaimedSnapshot()); got != 2 {
+		t.Fatalf("reclaim history length = %d, want 2", got)
+	}
+
+	// The counter is independent of the bounded history: even past the cap the
+	// KPI keeps counting.
+	for i := 0; i < maxReclaimed; i++ {
+		set.recordReclaim("h5", "h5-x", "idle")
+	}
+	if got := len(set.reclaimedSnapshot()); got != maxReclaimed {
+		t.Fatalf("reclaim history length = %d, want cap %d", got, maxReclaimed)
+	}
+	if m := set.monitorData(); m["reclaimed"] != int64(2+maxReclaimed) {
+		t.Fatalf("reclaimed counter = %v, want %d", m["reclaimed"], 2+maxReclaimed)
+	}
+
+	// runvm_status monitor is the same source as the canonical resource.
+	st, err := set.status(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := st.(map[string]any)
+	mon := root["monitor"].(map[string]any)
+	if mon["reclaimed"] != int64(2+maxReclaimed) {
+		t.Errorf("status monitor reclaimed = %v, want %d", mon["reclaimed"], 2+maxReclaimed)
+	}
+}
+
 // TestMetricsObserverNotFiredOnNonToolCalls guards the counter boundary: only
 // tools/call increments total_calls — resources/list and resources/read (the
 // catalog reads the console makes) must not.

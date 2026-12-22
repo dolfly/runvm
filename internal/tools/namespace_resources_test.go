@@ -55,7 +55,7 @@ func TestMonitorData(t *testing.T) {
 	if m["active_sessions"] != 0 {
 		t.Errorf("active_sessions = %v, want 0", m["active_sessions"])
 	}
-	if m["reclaimed"] != 0 {
+	if m["reclaimed"] != int64(0) {
 		t.Errorf("reclaimed = %v, want 0", m["reclaimed"])
 	}
 }

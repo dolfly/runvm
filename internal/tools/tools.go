@@ -105,8 +105,9 @@ type Reclaimed struct {
 // successful tools/call round-trips in this process's lifetime. They are reset on
 // restart — they describe this run, not the durable ledger.
 type Metrics struct {
-	TotalSessions int64 `json:"total_sessions"`
-	TotalCalls    int64 `json:"total_calls"`
+	TotalSessions  int64 `json:"total_sessions"`
+	TotalCalls     int64 `json:"total_calls"`
+	TotalReclaimed int64 `json:"total_reclaimed"`
 }
 
 // New builds the MCP server and the session set it operates on.
@@ -143,7 +144,9 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 			"last snapshot, so sessions that were open when the process stopped come back as stale entries " +
 			"instead of vanishing. The \"policy\" section reports the approval/capability gate: whether it is " +
 			"enabled, the connection agent/env identity (what to put in a grant), the default decision, the three " +
-			"axis switches (shell/upload/credentials) and any config load error. Cheap: does not boot anything.",
+			"axis switches (shell/upload/credentials) and any config load error. The \"monitor\" section " +
+			"carries the cumulative session/call/reclaim counters as a snapshot taken before this call " +
+			"finishes, so its total_calls does not yet include the status call itself. Cheap: does not boot anything.",
 		InputSchema: object(nil),
 		Handler:     s.status,
 	})
@@ -964,8 +967,15 @@ func (s *Set) sessionSummary() string {
 // it without bound.
 const maxReclaimed = 200
 
-// recordReclaim appends one entry to the bounded reclaim history.
+// recordReclaim appends one entry to the bounded reclaim history and bumps the
+// cumulative reclaim counter (DO-717). The history list is bounded so a
+// long-running server never grows it without bound; the counter is monotonic,
+// so the "累计回收" KPI keeps counting past the 200-entry cap.
 func (s *Set) recordReclaim(backend, id, reason string) {
+	s.metricsMu.Lock()
+	s.metrics.TotalReclaimed++
+	s.metricsMu.Unlock()
+
 	s.reclaimMu.Lock()
 	defer s.reclaimMu.Unlock()
 	s.reclaimed = append(s.reclaimed, Reclaimed{

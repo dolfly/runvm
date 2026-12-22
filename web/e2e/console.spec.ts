@@ -16,13 +16,14 @@ async function login(page: import("@playwright/test").Page) {
   await expect(page.locator(".topbar")).toBeVisible({ timeout: 15000 });
 }
 
-test("three-section navigation renders and deep links work", async ({ page }) => {
+test("top navigation renders and deep links work", async ({ page }) => {
   await login(page);
   const nav = page.locator(".nav a");
-  await expect(nav).toHaveCount(3);
+  await expect(nav).toHaveCount(4);
   await expect(nav.nth(0)).toHaveText("系统总览");
-  await expect(nav.nth(1)).toHaveText("资源管理");
-  await expect(nav.nth(2)).toHaveText("MCP调试");
+  await expect(nav.nth(1)).toHaveText("会话");
+  await expect(nav.nth(2)).toHaveText("资源管理");
+  await expect(nav.nth(3)).toHaveText("MCP调试");
 
   // overview page has backend cards
   await expect(page.locator(".backend-card")).toHaveCount(3);
@@ -118,8 +119,9 @@ test("i18n switch is in-place, persists, and leaves no untranslated chrome", asy
 
   await page.locator(".segmented button", { hasText: "EN" }).click();
   await expect(page.locator(".nav a").nth(0)).toHaveText("Overview");
-  await expect(page.locator(".nav a").nth(1)).toHaveText("Resources");
-  await expect(page.locator(".nav a").nth(2)).toHaveText("MCP Debug");
+  await expect(page.locator(".nav a").nth(1)).toHaveText("Sessions");
+  await expect(page.locator(".nav a").nth(2)).toHaveText("Resources");
+  await expect(page.locator(".nav a").nth(3)).toHaveText("MCP Debug");
 
   const marker = await page.evaluate(() => (window as unknown as { __marker: number }).__marker);
   expect(marker).toBe(12345);

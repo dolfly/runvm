@@ -76,18 +76,29 @@ export function renderSessions(): HTMLElement {
   filterBar.appendChild(backendSel);
 
   const seg = el("div", { class: "segmented" });
+  const segButtons: [StatusSeg, HTMLButtonElement][] = [];
   for (const [v, label] of [
     ["active", t("sessions.seg.active")],
     ["all", t("sessions.seg.all")],
     ["reclaimed", t("sessions.seg.reclaimed")],
   ] as [StatusSeg, string][]) {
-    const b = el("button", { class: statusSeg === v ? "active" : "" }, label);
+    const b = el("button", {}, label);
     b.addEventListener("click", () => {
       statusSeg = v;
+      syncSeg();
       draw();
     });
+    segButtons.push([v, b]);
     seg.appendChild(b);
   }
+  // The active class must follow every click, not just the mount-time default:
+  // draw() re-renders only the table, so the segment needs its own sync.
+  function syncSeg() {
+    for (const [v, b] of segButtons) {
+      b.className = statusSeg === v ? "active" : "";
+    }
+  }
+  syncSeg();
   filterBar.appendChild(seg);
   root.appendChild(filterBar);
 
