@@ -27,7 +27,10 @@ function isContainer(v: unknown): v is Record<string, unknown> | unknown[] {
 
 // nodeBlock renders one key/value subtree as a single element: a header line,
 // then (when expanded) nested children and a close-bracket line. Primitive
-// values are a single line.
+// values are a single line. Every container is a plain toggle: defaultDepth
+// only decides the *initial* open state, so any level can be collapsed and
+// re-expanded (the old build re-rendered a collapsed node with defaultDepth=0,
+// which re-collapsed it forever).
 function nodeBlock(key: string | undefined, value: unknown, depth: number, defaultDepth: number): HTMLElement {
   if (!isContainer(value)) {
     const line = el("div", { class: "jline", style: `padding-left:${depth * 16}px` });
@@ -43,7 +46,6 @@ function nodeBlock(key: string | undefined, value: unknown, depth: number, defau
   const entries: [string, unknown][] = isArr
     ? (value as unknown[]).map((v, i) => [String(i), v])
     : Object.entries(value as Record<string, unknown>);
-  const collapsed = depth >= defaultDepth && entries.length > 0;
 
   const wrap = el("div", { class: "jnode" });
   const header = el("div", { class: "jline", style: `padding-left:${depth * 16}px` });
@@ -51,39 +53,50 @@ function nodeBlock(key: string | undefined, value: unknown, depth: number, defau
     header.appendChild(el("span", { class: "jk" }, key));
     header.appendChild(el("span", { class: "jp" }, ": "));
   }
-  const arrow = el("span", { class: "jarrow" }, entries.length ? (collapsed ? "▸" : "▾") : " ");
+  const arrow = el("span", { class: "jarrow" }, entries.length ? (depth >= defaultDepth ? "▸" : "▾") : " ");
   header.appendChild(arrow);
   header.appendChild(el("span", { class: "jp" }, isArr ? "[" : "{"));
-  if (collapsed) {
-    header.appendChild(el("span", { class: "jsumb" }, `… ${entries.length} ${t("unit.items.other", { n: entries.length })}`));
+
+  // Empty containers are a single `[]`/`{}` line and are never collapsible.
+  if (entries.length === 0) {
     header.appendChild(el("span", { class: "jp" }, isArr ? "]" : "}"));
-    arrow.style.cursor = "pointer";
-    header.style.cursor = "pointer";
-    header.addEventListener("click", () => {
-      const expanded = nodeBlock(key, value, depth, 0);
-      wrap.replaceWith(expanded);
-    });
     wrap.appendChild(header);
     return wrap;
   }
-  wrap.appendChild(header);
-  if (entries.length === 0) {
-    header.appendChild(el("span", { class: "jp" }, isArr ? "]" : "}"));
-    return wrap;
-  }
-  arrow.style.cursor = "pointer";
-  let open = true;
+
+  let open = depth < defaultDepth;
+
   const children = el("div", { class: "jchildren" });
   for (const [k, v] of entries) children.appendChild(nodeBlock(k, v, depth + 1, defaultDepth));
   const closeLine = el("div", { class: "jline", style: `padding-left:${depth * 16}px` }, el("span", { class: "jp" }, isArr ? "]" : "}"));
+
+  // While closed, the header carries the "… N items" summary and the closing
+  // bracket; while open those hide and the children + closeLine show instead.
+  const summary = el("span", { class: "jsumb" }, `… ${t("unit.items.other", { n: entries.length })}`);
+  const headClose = el("span", { class: "jp" }, isArr ? "]" : "}");
+
+  wrap.appendChild(header);
   wrap.appendChild(children);
   wrap.appendChild(closeLine);
-  header.addEventListener("click", () => {
-    open = !open;
+  header.appendChild(summary);
+  header.appendChild(headClose);
+
+  arrow.style.cursor = "pointer";
+  header.style.cursor = "pointer";
+
+  const renderState = () => {
     arrow.textContent = open ? "▾" : "▸";
+    summary.style.display = open ? "none" : "";
+    headClose.style.display = open ? "none" : "";
     children.style.display = open ? "" : "none";
     closeLine.style.display = open ? "" : "none";
+  };
+
+  header.addEventListener("click", () => {
+    open = !open;
+    renderState();
   });
+  renderState();
   return wrap;
 }
 

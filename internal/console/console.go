@@ -14,6 +14,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -215,6 +216,14 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleResourceWrite(w, r)
 	case r.URL.Path == "/api/upload" && r.Method == http.MethodPost:
 		h.handleUpload(w, r)
+	case r.URL.Path == "/api/resources/mkdir" && r.Method == http.MethodPost:
+		h.handleMkdir(w, r)
+	case r.URL.Path == "/api/archive/list" && r.Method == http.MethodGet:
+		h.handleArchiveList(w, r)
+	case r.URL.Path == "/api/archive/read" && r.Method == http.MethodGet:
+		h.handleArchiveRead(w, r)
+	case r.URL.Path == "/api/archive/extract" && r.Method == http.MethodPost:
+		h.handleArchiveExtract(w, r)
 	case r.URL.Path == "/api/debug/catalog" && r.Method == http.MethodGet:
 		h.handleDebugCatalog(w, r)
 	case r.URL.Path == "/api/debug/lint" && r.Method == http.MethodGet:
@@ -353,11 +362,17 @@ func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Index the store's files by name once, so the console can fill in sha256
-	// and mod_time without hashing per entry.
+	// and mod_time without hashing per entry. Directories are collected
+	// separately and appended as browse-only entries below.
 	fileMeta := map[string]resources.Meta{}
+	dirNames := make([]string, 0)
 	if h.store != nil {
 		if metas, err := h.store.List(); err == nil {
 			for _, m := range metas {
+				if m.Dir {
+					dirNames = append(dirNames, m.Name)
+					continue
+				}
 				fileMeta[m.Name] = m
 			}
 		}
@@ -386,6 +401,18 @@ func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out = append(out, entry)
+	}
+	// Directories (created by Mkdir, possibly empty) are not MCP resources, so
+	// they do not appear in the resources/list result above. Surface them as
+	// browse-only entries so the file manager tree and list show them even when
+	// they contain no files.
+	for _, name := range dirNames {
+		out = append(out, map[string]any{
+			"uri":      namespace.CanonicalURI(namespace.HeadUser, name),
+			"name":     name,
+			"dir":      true,
+			"writable": true,
+		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resources":  out,
@@ -547,6 +574,107 @@ func (h *Handler) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, meta)
+}
+
+// handleMkdir creates a directory (and any missing parents) in the writable
+// user store. name is a store-relative path like "a/b/c".
+func (h *Handler) handleMkdir(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		http.Error(w, "missing name", http.StatusBadRequest)
+		return
+	}
+	if err := h.store.Mkdir(req.Name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name})
+}
+
+// handleArchiveList returns the members of an archive file in the user store.
+func (h *Handler) handleArchiveList(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	if name == "" {
+		http.Error(w, "missing name", http.StatusBadRequest)
+		return
+	}
+	entries, err := h.store.ArchiveList(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+// handleArchiveRead returns one archive member's decompressed contents, as
+// text when it is UTF-8 and as a base64 blob otherwise.
+func (h *Handler) handleArchiveRead(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	entry := r.URL.Query().Get("entry")
+	if name == "" || entry == "" {
+		http.Error(w, "missing name or entry", http.StatusBadRequest)
+		return
+	}
+	data, err := h.store.ArchiveRead(name, entry)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out := map[string]any{
+		"name":     entry,
+		"size":     len(data),
+		"mimeType": resources.DetectMime(entry, data),
+	}
+	if resources.IsText(data) {
+		out["text"] = string(data)
+	} else {
+		out["blob"] = base64.StdEncoding.EncodeToString(data)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleArchiveExtract unpacks an archive into a directory of the user store.
+func (h *Handler) handleArchiveExtract(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name string `json:"name"`
+		Dest string `json:"dest"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.Name == "" {
+		http.Error(w, "missing name", http.StatusBadRequest)
+		return
+	}
+	n, err := h.store.ArchiveExtract(req.Name, req.Dest)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"extracted": n})
 }
 
 // limit returns the store's per-file cap for request-body bounding.

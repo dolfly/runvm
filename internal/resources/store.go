@@ -45,7 +45,7 @@ var (
 )
 
 // Meta describes one stored resource. It is the result of upload/write and one
-// row of a listing.
+// row of a listing. Directories carry Dir=true and no size/hash/mime.
 type Meta struct {
 	URI      string    `json:"uri"`
 	Name     string    `json:"name"` // relative path within the root, /-separated
@@ -53,6 +53,7 @@ type Meta struct {
 	Sha256   string    `json:"sha256,omitempty"`
 	ModTime  time.Time `json:"mod_time"`
 	MimeType string    `json:"mime_type,omitempty"`
+	Dir      bool      `json:"dir,omitempty"`
 }
 
 // Store is a writable resource root. It owns a real (symlink-resolved)
@@ -223,6 +224,31 @@ func (s *Store) Write(name string, data []byte) (Meta, error) {
 	return s.meta(clean, int64(len(data)), sum[:], detectMime(clean, data))
 }
 
+// Mkdir creates a directory (and any missing parents) under the store root.
+// name is a relative path like "a/b/c"; it is validated with cleanRel so a
+// path cannot escape the root. Creating a directory that already exists is a
+// no-op success; a non-directory at the same path is an error.
+func (s *Store) Mkdir(name string) error {
+	clean, err := cleanRel(name)
+	if err != nil {
+		return err
+	}
+	full := filepath.Join(s.root, clean)
+	if !s.inside(full) {
+		return fmt.Errorf("%w: %q escapes the resources root", ErrTraversal, clean)
+	}
+	if fi, err := os.Lstat(full); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %q is a symlink", ErrTraversal, clean)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("resource path %q exists and is not a directory", clean)
+		}
+		return nil
+	}
+	return os.MkdirAll(full, 0o700)
+}
+
 // Read returns the raw bytes of a resource.
 func (s *Store) Read(name string) ([]byte, error) {
 	clean, err := cleanRel(name)
@@ -264,6 +290,20 @@ func (s *Store) List() ([]Meta, error) {
 			return nil
 		}
 		if d.IsDir() {
+			rel, err := filepath.Rel(s.root, path)
+			if err != nil {
+				return err
+			}
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			out = append(out, Meta{
+				URI:     "runvm://files/" + filepath.ToSlash(rel),
+				Name:    filepath.ToSlash(rel),
+				Dir:     true,
+				ModTime: fi.ModTime().UTC(),
+			})
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), tempPrefix) {
@@ -297,6 +337,11 @@ func (s *Store) List() ([]Meta, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
+
+// DetectMime sniffs a content type from the first bytes, falling back to the
+// file extension and finally octet-stream. It is the exported form of
+// detectMime, for the console's archive member reader.
+func DetectMime(name string, head []byte) string { return detectMime(name, head) }
 
 // IsText reports whether data should be served as a text resource rather than
 // a binary blob: valid UTF-8 with no NUL bytes.

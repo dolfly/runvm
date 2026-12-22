@@ -1,6 +1,7 @@
 package console
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -517,4 +518,94 @@ func TestSPADeepLinksServeShell(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("GET /../... = %d, want 404", resp.StatusCode)
 	}
+}
+
+func TestMkdirEndpoint(t *testing.T) {
+	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "p")
+
+	body, _ := json.Marshal(map[string]string{"name": "a/b/c"})
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/resources/mkdir", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("mkdir status = %d: %v", resp.StatusCode, out)
+	}
+
+	// The directory surfaces in /api/resources as a browse-only entry.
+	_, list := doReq(t, http.MethodGet, ts.URL+"/api/resources", cookie, nil, "")
+	found := false
+	for _, item := range list["resources"].([]any) {
+		e := item.(map[string]any)
+		if e["uri"] == "runvm://user/a/b/c" {
+			found = true
+			if e["dir"] != true {
+				t.Errorf("dir entry dir = %v", e["dir"])
+			}
+			if e["writable"] != true {
+				t.Errorf("dir entry writable = %v", e["writable"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("mkdir directory not in resources list: %v", list)
+	}
+
+	// Traversal is refused.
+	body, _ = json.Marshal(map[string]string{"name": "../evil"})
+	resp, _ = doReq(t, http.MethodPost, ts.URL+"/api/resources/mkdir", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("mkdir traversal status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestArchiveEndpoints(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "p")
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("docs/readme.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("zip hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write("bundle.zip", buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+
+	// List members.
+	_, list := doReq(t, http.MethodGet, ts.URL+"/api/archive/list?name="+url.QueryEscape("bundle.zip"), cookie, nil, "")
+	entries, ok := list["entries"].([]any)
+	if !ok || len(entries) != 1 {
+		t.Fatalf("archive list = %v", list)
+	}
+
+	// Read one member.
+	_, read := doReq(t, http.MethodGet, ts.URL+"/api/archive/read?name="+url.QueryEscape("bundle.zip")+"&entry="+url.QueryEscape("docs/readme.txt"), cookie, nil, "")
+	if read["text"] != "zip hello" {
+		t.Errorf("archive read = %v", read)
+	}
+
+	// Extract to a directory.
+	body, _ := json.Marshal(map[string]string{"name": "bundle.zip", "dest": "out"})
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/archive/extract", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("extract status = %d: %v", resp.StatusCode, out)
+	}
+	if n, _ := out["extracted"].(float64); n != 1 {
+		t.Errorf("extracted = %v, want 1", out["extracted"])
+	}
+
+	// The extracted file appears in the resource list.
+	_, rlist := doReq(t, http.MethodGet, ts.URL+"/api/resources", cookie, nil, "")
+	for _, item := range rlist["resources"].([]any) {
+		if e := item.(map[string]any); e["name"] == "out/docs/readme.txt" {
+			return
+		}
+	}
+	t.Fatalf("extracted file missing from resources: %v", rlist)
 }
