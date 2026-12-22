@@ -237,6 +237,16 @@ jobs:
           HOME: /tmp
         run: python3 scripts/e2e_webbrain_batch_extra.py
 
+      - name: zombie reaping regression e2e (DO-711, test-side)
+        # Independent rd_test addition: runvm runs as PID 1 of a private PID
+        # namespace (mirroring the container), so orphaned Xvfb/WebKit
+        # grandchildren reparent to it exactly as in production. Fails if any
+        # zombie lingers under runvm after open/close cycles. sudo because
+        # ubuntu-24.04 runners restrict unprivileged user namespaces, while
+        # root can always create a plain PID namespace.
+        timeout-minutes: 10
+        run: sudo -E env HOME=/tmp python3 scripts/e2e_zombie_reap.py --bin ./bin/runvm --cycles 10
+
       - name: graceful-restart ledger e2e (DO-127 B-1)
         # Regression guard for the cmd/runvm shutdown wiring: unit tests cover
         # the Set mechanics, but only a real SIGTERM to the real binary catches
