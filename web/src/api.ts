@@ -134,6 +134,16 @@ export interface Status {
     h5: H5Session[];
   };
   reclaimed: Reclaimed[];
+  monitor: Monitor;
+}
+
+// Monitor mirrors runvm://system/monitor: live session count plus the
+// cumulative in-memory counters (reset on restart).
+export interface Monitor {
+  active_sessions: number;
+  total_sessions: number;
+  total_calls: number;
+  reclaimed: number;
 }
 
 export interface AndroidSession {

@@ -247,6 +247,19 @@ button { font: inherit; }
 .backend-link { margin-top: var(--s-2); }
 .limit-value { font: 600 20px/28px var(--font-mono); color: var(--c-ink); margin-top: 4px; }
 
+/* KPI cards (§7.2, DO-717): 4-up grid above the backend cards. */
+.kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--s-4); }
+.kpi-card { min-height: 112px; display: flex; flex-direction: column; }
+.kpi-label { font: 400 var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--c-mute); }
+.kpi-value { font: 500 28px/36px var(--font-mono); color: var(--c-ink); margin: var(--s-2) 0; font-variant-numeric: tabular-nums; }
+.kpi-sub { font: 400 var(--fs-mono-sm)/var(--lh-mono-sm) var(--font-mono); color: var(--c-subtle); margin-top: auto; word-break: break-all; }
+.kpi-link { margin-top: var(--s-1); }
+
+/* Sessions page filter bar */
+.sessions-filter { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-3); flex-wrap: wrap; }
+.sessions-filter .input { flex: 1; min-width: 180px; }
+.sessions-body { min-height: 0; }
+
 /* Login page (§7.1): a single centered form column, no card chrome */
 .login-wrap { flex: 1; display: grid; place-items: center; padding: 24vh 0 0; }
 .login-col { width: 360px; }
@@ -389,6 +402,7 @@ button { font: inherit; }
 @media (max-width: 767px) {
   .page { padding: var(--s-4); }
   .card-grid { grid-template-columns: 1fr; }
+  .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--c-hairline); }
   .brand .ver { display: none; }
 }
