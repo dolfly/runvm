@@ -49,13 +49,13 @@ func TestNamespaceResourcesRegistered(t *testing.T) {
 func TestMonitorData(t *testing.T) {
 	set := newNamespaceSet(t)
 	m := set.monitorData()
-	if m["total_sessions"] != 0 || m["total_calls"] != 0 {
-		t.Errorf("reserved counters must start at zero: %v", m)
+	if m["total_sessions"] != int64(0) || m["total_calls"] != int64(0) {
+		t.Errorf("counters must start at zero: %v", m)
 	}
 	if m["active_sessions"] != 0 {
 		t.Errorf("active_sessions = %v, want 0", m["active_sessions"])
 	}
-	if m["reclaimed"] != 0 {
+	if m["reclaimed"] != int64(0) {
 		t.Errorf("reclaimed = %v, want 0", m["reclaimed"])
 	}
 }

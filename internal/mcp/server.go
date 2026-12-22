@@ -70,6 +70,11 @@ type Server struct {
 	policy      *policy.Engine
 	policyAgent string
 	policyEnv   string
+
+	// callObserver, when set, runs after every tools/call completes with the
+	// tool name and the handler's error (nil on success). It lets the owner
+	// keep lightweight counters without the server knowing what they mean.
+	callObserver func(name string, err error)
 }
 
 // NewServer creates an empty server. Tools are added before Serve.
@@ -94,6 +99,13 @@ func (s *Server) Tools() []*Tool {
 		out = append(out, s.tools[n])
 	}
 	return out
+}
+
+// SetCallObserver installs a hook run after each tools/call completes. It is
+// called with the tool name and the handler's error (nil on success), covering
+// both the success and the timed-out/failed paths.
+func (s *Server) SetCallObserver(fn func(name string, err error)) {
+	s.callObserver = fn
 }
 
 // SetPolicy installs the approval/capability gate and the connection identity
@@ -330,6 +342,9 @@ func (s *Server) callTool(ctx context.Context, params json.RawMessage) (any, *RP
 	defer cancel()
 
 	value, err := tool.Handler(cctx, p.Arguments)
+	if s.callObserver != nil {
+		s.callObserver(p.Name, err)
+	}
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return callResult{IsError: true, Content: []any{textContent{Type: "text",
