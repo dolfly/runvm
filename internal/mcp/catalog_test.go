@@ -69,14 +69,14 @@ func TestResourcesListAndRead(t *testing.T) {
 	}
 }
 
-func TestFilesLegacyAliasResolvesToUser(t *testing.T) {
+func TestLegacyAliasesResolve(t *testing.T) {
 	srv := NewServer("test", "0")
 	srv.AddResource(Resource{
-		URI: "runvm://files/user/docs/a.txt", Name: "a.txt", MimeType: "text/plain",
+		URI: "runvm://user/docs/a.txt", Name: "a.txt", MimeType: "text/plain",
 		Read: func(context.Context) (any, error) { return "canonical", nil },
 	})
 
-	// The legacy files/<path> form must read the same file as files/user/<path>.
+	// The legacy files/<path> form must read the same file as user/<path>.
 	got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"runvm://files/docs/a.txt"}}`)
 	result, _ := got[0]["result"].(map[string]any)
 	if result == nil {
@@ -88,9 +88,21 @@ func TestFilesLegacyAliasResolvesToUser(t *testing.T) {
 	}
 
 	// The canonical form still works.
-	got = serve(t, srv, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"runvm://files/user/docs/a.txt"}}`)
+	got = serve(t, srv, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"runvm://user/docs/a.txt"}}`)
 	if _, ok := got[0]["result"].(map[string]any); !ok {
-		t.Errorf("canonical files/user read failed: %v", got[0])
+		t.Errorf("canonical user/ read failed: %v", got[0])
+	}
+
+	// The other legacy heads resolve too.
+	for uri, want := range map[string]string{
+		"runvm://status":     "runvm://system/status",
+		"runvm://tools":      "runvm://agent/tools",
+		"runvm://screenshot": "runvm://resources/screenshot",
+		"runvm://pdf/h5-1":   "runvm://resources/pdf/h5-1",
+	} {
+		if got := canonicalReadURI(uri); got != want {
+			t.Errorf("canonicalReadURI(%q) = %q, want %q", uri, got, want)
+		}
 	}
 }
 

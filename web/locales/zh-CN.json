@@ -138,6 +138,7 @@
   "files.tools_entry": "工具目录",
   "files.status_entry": "状态",
   "files.system_group": "系统保留路径",
+  "files.pick_namespace": "从左侧树选择命名空间",
   "files.readonly_desc": "只读资源",
   "files.drag_hint": "松开以上传到 {path}",
   "files.discard_confirm_title": "放弃未保存的修改？",

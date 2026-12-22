@@ -10,10 +10,14 @@ type Kind = "image" | "json" | "md" | "text" | "other";
 
 interface Tree {
   name: string;
-  full: string;
+  full: string; // namespace-qualified path, e.g. "user/docs"
   dir: boolean;
+  uri?: string; // file URI for leaf nodes
   children: Tree[];
 }
+
+const USER_ROOT = "user";
+const RES_ROOT = "resources";
 
 export function renderFiles(): HTMLElement {
   const root = el("div", { class: "files-layout" });
@@ -55,9 +59,9 @@ export function renderFiles(): HTMLElement {
   viewPane.appendChild(statusBar);
 
   let files: ResourceEntry[] = [];
-  let systemNs: NamespaceEntry[] = [];
-  let cwd = new URLSearchParams(window.location.search).get("path") || "";
-  let selected: string | null = new URLSearchParams(window.location.search).get("file");
+  let groups: NamespaceEntry[] = [];
+  let cwd = new URLSearchParams(window.location.search).get("path") || USER_ROOT;
+  let selected: string | null = new URLSearchParams(window.location.search).get("file"); // file URI
   let selectedSystem: string | null = null;
   let editing = false;
   let dirty = false;
@@ -65,29 +69,49 @@ export function renderFiles(): HTMLElement {
   let editKind: Kind = "text";
   let statePill: HTMLElement | null = null;
 
-  // --- data / tree ---
+  // --- data / navigation ---
 
-  function buildTree(): Tree[] {
+  function filesUnder(rootName: string): ResourceEntry[] {
+    return files.filter((f) => f.uri.startsWith(`runvm://${rootName}/`));
+  }
+
+  function currentRoot(): string {
+    return cwd === RES_ROOT || cwd.startsWith(RES_ROOT + "/") ? RES_ROOT : USER_ROOT;
+  }
+
+  // relPath is the cwd relative to its root ("" at the root itself).
+  function relPath(): string {
+    if (cwd === "" || cwd === USER_ROOT || cwd === RES_ROOT) return "";
+    const i = cwd.indexOf("/");
+    return i >= 0 ? cwd.slice(i + 1) : "";
+  }
+
+  function scopedFiles(): ResourceEntry[] {
+    return filesUnder(currentRoot());
+  }
+
+  function buildTree(rootName: string): Tree[] {
     const roots: Tree[] = [];
-    const ensure = (nodes: Tree[], seg: string, full: string, dir: boolean): Tree => {
+    const ensure = (nodes: Tree[], seg: string, full: string, dir: boolean, uri?: string): Tree => {
       let n = nodes.find((x) => x.name === seg && x.dir === dir);
       if (!n) {
-        n = { name: seg, full, dir, children: [] };
+        n = { name: seg, full, dir, uri, children: [] };
         nodes.push(n);
       }
       return n;
     };
-    for (const f of files) {
+    for (const f of filesUnder(rootName)) {
       const name = f.name || "";
       const segs = name.split("/");
       let cur = roots;
       let acc = "";
       segs.forEach((seg, i) => {
         acc = acc ? `${acc}/${seg}` : seg;
+        const full = `${rootName}/${acc}`;
         const isLast = i === segs.length - 1;
-        if (isLast) ensure(cur, seg, acc, false);
+        if (isLast) ensure(cur, seg, full, false, f.uri);
         else {
-          const d = ensure(cur, seg, acc, true);
+          const d = ensure(cur, seg, full, true);
           cur = d.children;
         }
       });
@@ -102,22 +126,21 @@ export function renderFiles(): HTMLElement {
 
   function renderTree() {
     treeEl.replaceChildren();
-
-    // System reserved paths: read-only nodes whose content renders in the
-    // right pane. Every namespace is always present even before it has data.
-    treeEl.appendChild(el("div", { class: "tree-group" }, t("files.system_group")));
-    for (const ns of systemNs) {
-      const node = el("div", { class: "tree-node readonly" + (selectedSystem === ns.uri ? " selected" : "") });
-      node.appendChild(el("span", { class: "tree-ic" }, "▦"));
-      node.appendChild(el("span", { class: "tree-name mono" }, ns.name));
-      node.appendChild(pill("outline", t("state.readonly")));
-      node.addEventListener("click", () => viewSystem(ns.uri));
-      treeEl.appendChild(node);
+    for (const g of groups) {
+      treeEl.appendChild(el("div", { class: "tree-group" }, `${g.name}/`));
+      if (g.kind === "readonly") {
+        for (const child of g.children || []) {
+          const node = el("div", { class: "tree-node readonly" + (selectedSystem === child.uri ? " selected" : "") });
+          node.appendChild(el("span", { class: "tree-ic" }, "▦"));
+          node.appendChild(el("span", { class: "tree-name mono" }, child.name));
+          node.appendChild(pill("outline", t("state.readonly")));
+          node.addEventListener("click", () => viewSystem(child.uri));
+          treeEl.appendChild(node);
+        }
+      } else {
+        for (const n of buildTree(g.name)) treeEl.appendChild(renderTreeNode(n, 0));
+      }
     }
-
-    treeEl.appendChild(el("div", { class: "tree-group" }, "runvm://files"));
-    const roots = buildTree();
-    for (const n of roots) treeEl.appendChild(renderTreeNode(n, 0));
   }
 
   function viewSystem(uri: string) {
@@ -132,14 +155,15 @@ export function renderFiles(): HTMLElement {
 
   function renderTreeNode(n: Tree, depth: number): HTMLElement {
     const holder = el("div");
-    const node = el("div", { class: "tree-node" + (selected === n.full ? " selected" : "") });
+    const isSelected = !n.dir && n.uri && selected === n.uri;
+    const node = el("div", { class: "tree-node" + (isSelected ? " selected" : "") });
     node.style.paddingLeft = `${depth * 12 + 8}px`;
     const arrow = el("span", { class: "tree-arrow" }, n.dir ? "▾" : "");
     node.appendChild(arrow);
     node.appendChild(el("span", { class: "tree-name mono" }, n.name));
     node.addEventListener("click", () => {
       if (n.dir) setCwd(n.full);
-      else select(n.full);
+      else if (n.uri) select(n.uri);
     });
     holder.appendChild(node);
     if (n.dir) {
@@ -160,17 +184,20 @@ export function renderFiles(): HTMLElement {
   function setCwd(dir: string) {
     cwd = dir;
     selectedSystem = null;
+    selected = null;
     go(`/resources/files?path=${encodeURIComponent(dir)}`);
+    renderTree();
     renderList();
     renderCrumb();
+    renderView();
   }
 
-  function select(name: string) {
-    selected = name;
+  function select(uri: string) {
+    selected = uri;
     selectedSystem = null;
     editing = false;
     dirty = false;
-    go(`/resources/files?path=${encodeURIComponent(cwd)}&file=${encodeURIComponent(name)}`);
+    go(`/resources/files?path=${encodeURIComponent(cwd)}&file=${encodeURIComponent(uri)}`);
     renderTree();
     renderList();
     void renderView();
@@ -178,8 +205,8 @@ export function renderFiles(): HTMLElement {
 
   function renderCrumb() {
     clear(crumb);
-    const segs = cwd ? cwd.split("/") : [];
-    const rootLink = el("span", { class: "crumb-seg" }, "runvm://files");
+    const segs = cwd ? cwd.split("/").filter(Boolean) : [];
+    const rootLink = el("span", { class: "crumb-seg" }, "runvm://");
     rootLink.addEventListener("click", () => setCwd(""));
     crumb.appendChild(rootLink);
     let acc = "";
@@ -196,26 +223,36 @@ export function renderFiles(): HTMLElement {
   function directChildren(): { dirs: string[]; files: ResourceEntry[] } {
     const dirs = new Set<string>();
     const direct: ResourceEntry[] = [];
-    for (const f of files) {
+    const rel = relPath();
+    const prefix = rel ? rel + "/" : "";
+    for (const f of scopedFiles()) {
       const name = f.name || "";
-      const rel = cwd ? (name.startsWith(cwd + "/") ? name.slice(cwd.length + 1) : null) : name;
-      if (rel === null) continue;
-      const i = rel.indexOf("/");
-      if (i >= 0) {
-        dirs.add(rel.slice(0, i));
-      } else if (rel) {
-        direct.push(f);
-      }
+      const rest = rel ? (name.startsWith(prefix) ? name.slice(prefix.length) : null) : name;
+      if (rest === null || rest === "") continue;
+      const i = rest.indexOf("/");
+      if (i >= 0) dirs.add(rest.slice(0, i));
+      else direct.push(f);
     }
     return { dirs: [...dirs].sort(), files: direct };
   }
 
   function renderList() {
     listBody.replaceChildren();
+    const inUser = currentRoot() === USER_ROOT;
+    uploadBtn.style.display = inUser ? "" : "none";
+
+    if (cwd === "") {
+      listBody.appendChild(emptyState("▤", t("nav.resources"), t("files.pick_namespace")));
+      return;
+    }
     const { dirs, files: direct } = directChildren();
     if (!dirs.length && !direct.length) {
-      listBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc"),
-        el("button", { class: "btn ghost sm", onclick: () => fileInput.click() }, t("empty.upload_action"))));
+      if (inUser) {
+        listBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc"),
+          el("button", { class: "btn ghost sm", onclick: () => fileInput.click() }, t("empty.upload_action"))));
+      } else {
+        listBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc")));
+      }
       return;
     }
     const table = el("table", { class: "table" });
@@ -229,17 +266,16 @@ export function renderFiles(): HTMLElement {
       row.appendChild(el("td", { class: "num" }, "—"));
       row.appendChild(el("td", {}, "—"));
       row.style.cursor = "pointer";
-      row.addEventListener("click", () => setCwd(cwd ? `${cwd}/${d}` : d));
+      row.addEventListener("click", () => setCwd(`${cwd}/${d}`));
       tbody.appendChild(row);
     }
     for (const f of direct) {
-      const name = f.name || "";
-      const row = el("tr", { class: selected === name ? "selected" : "" });
-      row.appendChild(el("td", { class: "mono" }, name.split("/").pop() || name));
+      const row = el("tr", { class: selected === f.uri ? "selected" : "" });
+      row.appendChild(el("td", { class: "mono" }, (f.name || "").split("/").pop() || f.name || ""));
       row.appendChild(el("td", { class: "num" }, fmtBytes(f.size || 0)));
       row.appendChild(el("td", { class: "mono", title: f.mod_time || "" }, f.mod_time ? fmtTimeShort(f.mod_time) : "—"));
       row.style.cursor = "pointer";
-      row.addEventListener("click", () => select(name));
+      row.addEventListener("click", () => select(f.uri));
       tbody.appendChild(row);
     }
     table.appendChild(tbody);
@@ -274,7 +310,7 @@ export function renderFiles(): HTMLElement {
       viewBody.appendChild(emptyState("▤", t("empty.files.title"), t("empty.files.desc")));
       return;
     }
-    const entry = files.find((f) => f.name === selected);
+    const entry = files.find((f) => f.uri === selected);
     if (!entry) {
       viewBody.appendChild(errorState(t("error.not_found"), selected));
       return;
@@ -285,13 +321,12 @@ export function renderFiles(): HTMLElement {
     // header bar
     viewBar.appendChild(el("span", { class: "mono" }, entry.name || ""));
     viewBar.appendChild(pill("neutral", extLabel(entry), { mono: true }));
-    const writable = entry.writable !== false;
+    const writable = entry.writable === true;
     statePill = pill(writable ? "ok" : "outline", writable ? t("state.writable") : t("state.readonly"), { dot: writable ? "ok" : undefined });
     viewBar.appendChild(statePill);
     viewBar.appendChild(el("span", { class: "spacer" }));
 
     if (!writable) {
-      // read-only resource: no edit affordance at all (§8.3)
       viewBar.appendChild(el("span", { class: "mute" }, t("files.readonly_desc")));
     } else if (!editing && kind !== "other" && kind !== "image") {
       viewBar.appendChild(el("button", { class: "btn ghost sm", onclick: () => enterEdit() }, t("action.edit")));
@@ -358,7 +393,14 @@ export function renderFiles(): HTMLElement {
   }
 
   async function renderSystemView() {
-    const ns = systemNs.find((n) => n.uri === selectedSystem);
+    let ns: { uri: string; description?: string } | null = null;
+    for (const g of groups) {
+      const child = (g.children || []).find((c) => c.uri === selectedSystem);
+      if (child) {
+        ns = child;
+        break;
+      }
+    }
     if (!ns) {
       viewBody.appendChild(errorState(t("error.not_found"), selectedSystem || ""));
       return;
@@ -434,7 +476,7 @@ export function renderFiles(): HTMLElement {
   }
 
   async function save() {
-    const entry = files.find((f) => f.name === selected);
+    const entry = files.find((f) => f.uri === selected);
     if (!entry) return;
     if (editKind === "json") {
       const err = validateJson(editContent);
@@ -444,7 +486,7 @@ export function renderFiles(): HTMLElement {
       }
     }
     try {
-      await api.write(selected!, editContent);
+      await api.write(entry.name || "", editContent);
       editing = false;
       dirty = false;
       toast("ok", t("state.saved"));
@@ -479,25 +521,30 @@ export function renderFiles(): HTMLElement {
 
   async function reload() {
     const res = await api.resources();
-    systemNs = res.namespaces || [];
-    files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://files/"));
+    groups = res.namespaces || [];
+    files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://user/") || r.uri.startsWith("runvm://resources/"));
     renderTree();
     renderList();
     renderCrumb();
     await renderView();
   }
 
-  // --- upload ---
+  // --- upload (user/ only) ---
+
+  function uploadTarget(name: string): string {
+    const rel = relPath();
+    return rel ? `${rel}/${name}` : name;
+  }
 
   uploadBtn.addEventListener("click", () => fileInput.click());
   fileInput.addEventListener("change", async () => {
     const list = Array.from(fileInput.files || []);
     fileInput.value = "";
     for (const f of list) {
-      const target = cwd ? `${cwd}/${f.name}` : f.name;
+      const target = uploadTarget(f.name);
       try {
         await api.upload(f, target);
-        toast("ok", t("state.saved"), `runvm://files/${target}`);
+        toast("ok", t("state.saved"), `runvm://user/${target}`);
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         toast("danger", t("error.upload_failed"), msg);
@@ -515,12 +562,16 @@ export function renderFiles(): HTMLElement {
   listBody.addEventListener("drop", async (e) => {
     e.preventDefault();
     listBody.classList.remove("drag-over");
+    if (currentRoot() !== USER_ROOT) {
+      toast("danger", t("files.drag_disabled"));
+      return;
+    }
     const items = Array.from(e.dataTransfer?.files || []);
     for (const f of items) {
-      const target = cwd ? `${cwd}/${f.name}` : f.name;
+      const target = uploadTarget(f.name);
       try {
         await api.upload(f, target);
-        toast("ok", t("state.saved"), `runvm://files/${target}`);
+        toast("ok", t("state.saved"), `runvm://user/${target}`);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         toast("danger", t("error.upload_failed"), msg);
@@ -530,7 +581,10 @@ export function renderFiles(): HTMLElement {
   });
 
   upBtn.addEventListener("click", () => {
-    if (!cwd) return;
+    if (!cwd || cwd === USER_ROOT || cwd === RES_ROOT) {
+      setCwd("");
+      return;
+    }
     const i = cwd.lastIndexOf("/");
     setCwd(i >= 0 ? cwd.slice(0, i) : "");
   });
@@ -544,8 +598,8 @@ export function renderFiles(): HTMLElement {
   void (async () => {
     try {
       const res = await api.resources();
-      systemNs = res.namespaces || [];
-      files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://files/"));
+      groups = res.namespaces || [];
+      files = (res.resources || []).filter((r) => r.uri.startsWith("runvm://user/") || r.uri.startsWith("runvm://resources/"));
       renderTree();
       renderCrumb();
       renderList();

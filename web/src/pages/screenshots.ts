@@ -37,8 +37,8 @@ export function renderScreenshots(): HTMLElement {
     try {
       const res = await api.resources();
       shots = (res.resources || [])
-        .filter((r) => r.uri.startsWith("runvm://screenshot/"))
-        .map((r) => ({ uri: r.uri, session: r.uri.slice("runvm://screenshot/".length), target: r.description || "" }));
+        .filter((r) => r.uri.startsWith("runvm://resources/screenshot/"))
+        .map((r) => ({ uri: r.uri, session: r.uri.slice("runvm://resources/screenshot/".length), target: r.description || "" }));
       if (!selected && shots.length) selected = shots[0].session;
       drawList();
       drawPreview();

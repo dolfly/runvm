@@ -7,7 +7,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/persist"
 	"github.com/dolfly/runvm/internal/resources"
 )
@@ -23,24 +22,27 @@ func newNamespaceSet(t *testing.T) *Set {
 	return set
 }
 
-func TestResourcesOverviewNamespaces(t *testing.T) {
-	set := newNamespaceSet(t)
-	overview := set.resourcesOverview()
-	ns, ok := overview["namespaces"].([]namespace.Descriptor)
-	if !ok {
-		t.Fatalf("overview namespaces = %T, want []namespace.Descriptor", overview["namespaces"])
+func TestNamespaceResourcesRegistered(t *testing.T) {
+	srv, _ := New("test", Limits{})
+	list := call(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/list"}`)
+	entries, _ := list["resources"].([]any)
+	uris := map[string]bool{}
+	for _, e := range entries {
+		uris[e.(map[string]any)["uri"].(string)] = true
 	}
-	got := make([]string, 0, len(ns))
-	for _, d := range ns {
-		got = append(got, d.Name)
-	}
-	for _, want := range []string{"status", "resources", "monitor", "sessions", "profiles", "tools", "flags", "gpu", "files", "screenshot", "pdf"} {
-		if !contains(got, want) {
-			t.Errorf("overview namespaces missing %q: %v", want, got)
+	for _, want := range []string{
+		"runvm://system/status",
+		"runvm://system/monitor",
+		"runvm://system/sessions",
+		"runvm://system/profiles",
+		"runvm://system/flags",
+		"runvm://system/gpu",
+		"runvm://agent/tools",
+		"runvm://agent/prompts",
+	} {
+		if !uris[want] {
+			t.Errorf("resources/list missing %q: %v", want, uris)
 		}
-	}
-	if overview["scheme"] != "runvm://" {
-		t.Errorf("scheme = %v", overview["scheme"])
 	}
 }
 
@@ -160,10 +162,10 @@ func TestLandArtifactAppearsInCatalog(t *testing.T) {
 	for _, e := range entries {
 		entry := e.(map[string]any)
 		uri, _ := entry["uri"].(string)
-		if strings.HasPrefix(uri, "runvm://files/artifact/screenshot/h5-1/") {
+		if strings.HasPrefix(uri, "runvm://resources/screenshot/h5-1/") {
 			found = true
-			if entry["namespace"] != "files:artifact" {
-				t.Errorf("artifact namespace = %v, want files:artifact", entry["namespace"])
+			if entry["namespace"] != "resources" {
+				t.Errorf("artifact namespace = %v, want resources", entry["namespace"])
 			}
 		}
 	}
@@ -182,7 +184,7 @@ func TestArtifactReadRoundTrip(t *testing.T) {
 
 	set.landArtifact("pdf", "h5-2", "pdf", []byte("%PDF-1.4\x00"))
 	name := artifactSuffix(t, artifacts, "pdf/h5-2")
-	read := call(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"runvm://files/artifact/pdf/h5-2/`+name+`"}}`)
+	read := call(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"runvm://resources/pdf/h5-2/`+name+`"}}`)
 	contents, _ := read["contents"].([]any)
 	blob, _ := contents[0].(map[string]any)["blob"].(string)
 	if blob == "" {
@@ -205,13 +207,4 @@ func artifactSuffix(t *testing.T, store *resources.Store, path string) string {
 	}
 	t.Fatalf("no artifact under %q: %v", path, metas)
 	return ""
-}
-
-func contains(list []string, s string) bool {
-	for _, v := range list {
-		if v == s {
-			return true
-		}
-	}
-	return false
 }

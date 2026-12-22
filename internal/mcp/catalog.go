@@ -33,9 +33,8 @@ type resourceEntry struct {
 	MimeType    string `json:"mimeType,omitempty"`
 	Size        int64  `json:"size,omitempty"`
 	// Namespace is the runvm:// grouping key this resource belongs to (see
-	// internal/namespace.Key): a reserved head for system paths, "files:user"
-	// or "files:artifact" for files, and "screenshot"/"pdf" for functional
-	// entries. It lets clients group the catalog by namespace.
+	// internal/namespace.Key): the canonical top-level head — user, resources,
+	// agent or system. It lets clients group the catalog by namespace.
 	Namespace string `json:"namespace,omitempty"`
 }
 
@@ -97,10 +96,10 @@ func (s *Server) listResources() any {
 	return map[string]any{"resources": entries, "namespaces": namespace.Overview()}
 }
 
-// namespaceKey returns the grouping key for a resource URI, or "" when it is
-// not a recognised runvm:// URI.
+// namespaceKey returns the grouping key for a resource URI: the canonical
+// top-level head (user/resources/agent/system), or "" for non-runvm:// URIs.
 func namespaceKey(uri string) string {
-	p, ok := namespace.Parse(uri)
+	p, _, ok := namespace.Resolve(uri)
 	if !ok {
 		return ""
 	}
@@ -114,9 +113,9 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, rpcErrorf(CodeInvalidParams, "resources/read: %v", err)
 	}
-	// The legacy files/<path> form is an alias for files/user/<path>; rewrite
-	// it before matching so a client that only knows the short form (which
-	// runvm_upload/runvm_write still return) keeps reading the same file.
+	// Legacy URIs (status/tools/files/screenshot/pdf) are aliases onto the
+	// canonical four-category layout; rewrite them before matching so a client
+	// that only knows the short forms keeps reading the same resource.
 	p.URI = canonicalReadURI(p.URI)
 	for _, r := range s.allResources() {
 		if r.URI != p.URI {
@@ -152,19 +151,16 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 	return nil, rpcErrorf(CodeInvalidParams, "resources/read: unknown uri %q", p.URI)
 }
 
-// canonicalReadURI normalises a files-family URI before resources/read matches
-// it: the legacy files/<path> form resolves to files/user/<path>. Non-files
-// URIs pass through unchanged.
+// canonicalReadURI normalises a runvm:// URI before resources/read matches it:
+// the legacy status/tools/files/screenshot/pdf forms resolve onto their
+// canonical user/resources/agent/system URIs. Non-runvm:// URIs pass through
+// unchanged.
 func canonicalReadURI(uri string) string {
-	p, ok := namespace.Parse(uri)
+	p, _, ok := namespace.Resolve(uri)
 	if !ok {
 		return uri
 	}
-	sub, path, ok := namespace.ResolveFiles(p)
-	if !ok {
-		return uri
-	}
-	return namespace.CanonicalFilesURI(sub, path)
+	return p.URI()
 }
 
 func (s *Server) promptByName(name string) (Prompt, bool) {
@@ -176,6 +172,13 @@ func (s *Server) promptByName(name string) (Prompt, bool) {
 		}
 	}
 	return Prompt{}, false
+}
+
+// Prompts returns the registered prompts in registration order.
+func (s *Server) Prompts() []Prompt {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+	return append([]Prompt(nil), s.prompts...)
 }
 
 func (s *Server) listPrompts() any {

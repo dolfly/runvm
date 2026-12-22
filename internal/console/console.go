@@ -335,16 +335,16 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the
-// writable runvm://files/user/ entries and attaching the structured sha256 and
+// writable runvm://user/ entries and attaching the structured sha256 and
 // modification time the file-info view and status bar need. The MCP catalog
 // only carries uri/name/description/mimeType/size, so those two fields come
 // straight from the store's own listing.
 //
-// The list is the namespace-consolidated catalog: system reserved paths and
-// files/artifact entries are read-only, files/user is writable. For the
-// files/user entries the `name` field is rewritten to the path under the
-// resources root (the console file browser treats `name` as the path); for
-// files/artifact it is the path under the artifact root.
+// The list is the namespace-consolidated catalog: user/ is writable, resources/
+// (business output) is browsable but read-only, agent/ and system/ are
+// read-only. For user/ entries the `name` field is rewritten to the path under
+// the resources root (the console file browser treats `name` as the path); for
+// resources/ entries it is the path under the artifact root.
 func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 	result, rerr := h.dispatch(r.Context(), "resources/list", nil)
 	if rerr != nil {
@@ -372,52 +372,62 @@ func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 		}
 		uri, _ := entry["uri"].(string)
 		entry["writable"] = false
-		if parts, ok := namespace.Parse(uri); ok && parts.Head == namespace.FilesHead {
-			sub, path, _ := namespace.ResolveFiles(parts)
-			switch sub {
-			case namespace.FilesUser:
+		if parts, kind, ok := namespace.Resolve(uri); ok {
+			switch kind {
+			case namespace.KindUser:
 				entry["writable"] = true
-				entry["name"] = path
-				if m, ok := fileMeta[path]; ok {
+				entry["name"] = parts.Rest
+				if m, ok := fileMeta[parts.Rest]; ok {
 					entry["sha256"] = m.Sha256
 					entry["mod_time"] = m.ModTime.UTC().Format(time.RFC3339)
 				}
-			case namespace.FilesArtifact:
-				entry["name"] = path
+			case namespace.KindResource:
+				entry["name"] = parts.Rest
 			}
 		}
 		out = append(out, entry)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resources":  out,
-		"namespaces": systemNamespaceList(out),
+		"namespaces": namespaceGroups(out),
 	})
 }
 
-// systemNamespaceList builds the read-only system-path section of the console
-// tree: one entry per reserved path, with its live description pulled from the
-// catalog. Every reserved path is always present even before it has data.
-func systemNamespaceList(resources []map[string]any) []map[string]any {
-	desc := map[string]string{}
+// namespaceGroups builds the four-category tree the console sidebar renders:
+// user/ and resources/ are file trees, agent/ and system/ are read-only groups
+// whose children are the fixed resource URIs. Descriptions are pulled from the
+// live catalog, so a child is described even before it has data.
+func namespaceGroups(resources []map[string]any) []map[string]any {
+	descByURI := map[string]string{}
 	for _, e := range resources {
-		ns, _ := e["namespace"].(string)
-		if ns == "" {
-			continue
-		}
-		if d, _ := e["description"].(string); d != "" && desc[ns] == "" {
-			desc[ns] = d
+		uri, _ := e["uri"].(string)
+		if d, _ := e["description"].(string); d != "" && descByURI[uri] == "" {
+			descByURI[uri] = d
 		}
 	}
-	out := make([]map[string]any, 0, len(namespace.Reserved))
-	for _, r := range namespace.Reserved {
-		out = append(out, map[string]any{
-			"uri":         namespace.Scheme + "://" + r,
-			"name":        r,
-			"description": desc[r],
-			"mimeType":    "application/json",
-			"writable":    false,
-			"namespace":   r,
-		})
+	out := make([]map[string]any, 0, len(namespace.Heads()))
+	for _, g := range namespace.Overview() {
+		entry := map[string]any{
+			"name":     g.Name,
+			"kind":     g.Kind,
+			"writable": g.Writable,
+		}
+		if g.Kind == "readonly" {
+			children := make([]map[string]any, 0, len(g.Children))
+			for _, c := range g.Children {
+				uri := namespace.CanonicalURI(g.Name, c)
+				children = append(children, map[string]any{
+					"uri":         uri,
+					"name":        c,
+					"description": descByURI[uri],
+					"mimeType":    "application/json",
+					"writable":    false,
+					"namespace":   g.Name,
+				})
+			}
+			entry["children"] = children
+		}
+		out = append(out, entry)
 	}
 	return out
 }

@@ -10,27 +10,16 @@ import (
 
 	"github.com/dolfly/runvm/internal/android"
 	"github.com/dolfly/runvm/internal/mcp"
-	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/persist"
 )
 
-// registerNamespaceResources adds the reserved system paths that the
-// namespace consolidation introduces (DO-715): resources, monitor, sessions,
-// profiles, flags and gpu. status and tools are registered in registerCatalog
-// alongside the tools. Every one is read-only and returns live JSON/metadata.
+// registerNamespaceResources adds the system built-ins (system/) and the agent
+// capabilities (agent/prompts) that the namespace consolidation introduces
+// (DO-715). system/status and agent/tools are registered in registerCatalog
+// next to the tools; every one here is read-only and returns live JSON.
 func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://resources",
-		Name:        "Resource overview",
-		Description: "The runvm:// namespace: reserved system paths and the files prefix, grouped.",
-		MimeType:    "application/json",
-		Read: func(context.Context) (any, error) {
-			return s.resourcesOverview(), nil
-		},
-	})
-
-	srv.AddResource(mcp.Resource{
-		URI:         "runvm://monitor",
+		URI:         "runvm://system/monitor",
 		Name:        "Monitor metrics",
 		Description: "Live session and call counters. The cumulative counters are reserved here and filled in by the metrics task.",
 		MimeType:    "application/json",
@@ -40,7 +29,7 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	})
 
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://sessions",
+		URI:         "runvm://system/sessions",
 		Name:        "Sessions",
 		Description: "Live session details plus the reclaimed history.",
 		MimeType:    "application/json",
@@ -50,7 +39,7 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	})
 
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://profiles",
+		URI:         "runvm://system/profiles",
 		Name:        "Browser profiles",
 		Description: "Browser profile metadata only — names, directories, sizes and live sessions. Never cookie or localStorage contents.",
 		MimeType:    "application/json",
@@ -60,7 +49,7 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	})
 
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://flags",
+		URI:         "runvm://system/flags",
 		Name:        "Runtime flags",
 		Description: "Runtime configuration values. Read-only here; runtime mutation lands in the flags task.",
 		MimeType:    "application/json",
@@ -70,7 +59,7 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	})
 
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://gpu",
+		URI:         "runvm://system/gpu",
 		Name:        "Backend capability",
 		Description: "Backend capability and asset status (android/ios/h5), read-only.",
 		MimeType:    "application/json",
@@ -78,26 +67,29 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 			return s.gpuData(), nil
 		},
 	})
-}
 
-// resourcesOverview is the runvm://resources document: the namespace layout in
-// one place. It is a stable overview; the full grouped directory is what
-// resources/list returns under its "namespaces" field.
-func (s *Set) resourcesOverview() map[string]any {
-	return map[string]any{
-		"scheme":      namespace.Scheme + "://",
-		"description": "runvm resource namespace (mirrors chrome://): reserved system paths are read-only live JSON; files/ maps onto real filesystem roots.",
-		"namespaces":  namespace.Overview(),
-		"files": map[string]any{
-			namespace.FilesUser:     namespace.CanonicalFilesURI(namespace.FilesUser, "<path>") + " -> RUNVM_RESOURCES_DIR (writable)",
-			namespace.FilesArtifact: namespace.CanonicalFilesURI(namespace.FilesArtifact, "<source>/<path>") + " -> <data_dir>/artifacts (business output)",
+	srv.AddResource(mcp.Resource{
+		URI:         "runvm://agent/prompts",
+		Name:        "Prompts",
+		Description: "The parameterised prompt templates this server exposes.",
+		MimeType:    "application/json",
+		Read: func(context.Context) (any, error) {
+			prompts := make([]map[string]any, 0)
+			for _, p := range srv.Prompts() {
+				entry := map[string]any{"name": p.Name, "description": p.Description}
+				if len(p.Arguments) > 0 {
+					entry["arguments"] = p.Arguments
+				}
+				prompts = append(prompts, entry)
+			}
+			return map[string]any{"prompts": prompts}, nil
 		},
-	}
+	})
 }
 
-// monitorData is the runvm://monitor document. The live session count and the
-// reclaim count are real; the cumulative counters are reserved placeholders
-// that the metrics task fills in.
+// monitorData is the runvm://system/monitor document. The live session count
+// and the reclaim count are real; the cumulative counters are reserved
+// placeholders that the metrics task fills in.
 func (s *Set) monitorData() map[string]any {
 	return map[string]any{
 		"active_sessions": s.Android.Len() + s.IOS.Len() + s.H5.Len(),
@@ -107,8 +99,8 @@ func (s *Set) monitorData() map[string]any {
 	}
 }
 
-// sessionsData is the runvm://sessions document: the same live session details
-// runvm_status reports, plus the reclaimed history.
+// sessionsData is the runvm://system/sessions document: the same live session
+// details runvm_status reports, plus the reclaimed history.
 func (s *Set) sessionsData() map[string]any {
 	return map[string]any{
 		"sessions": map[string]any{
@@ -120,8 +112,8 @@ func (s *Set) sessionsData() map[string]any {
 	}
 }
 
-// gpuData is the runvm://gpu document: backend capability and asset status,
-// deliberately lightweight and read-only (it never probes hardware).
+// gpuData is the runvm://system/gpu document: backend capability and asset
+// status, deliberately lightweight and read-only (it never probes hardware).
 func (s *Set) gpuData() map[string]any {
 	assets := android.AssetsDir()
 	return map[string]any{
@@ -140,9 +132,9 @@ func (s *Set) gpuData() map[string]any {
 	}
 }
 
-// flagsData is the runvm://flags document: the runtime configuration values.
-// It is a read-only snapshot here; the flags task adds the full list, the
-// mutability/persistence annotations and the dynamic-modification path.
+// flagsData is the runvm://system/flags document: the runtime configuration
+// values. It is a read-only snapshot here; the flags task adds the full list,
+// the mutability/persistence annotations and the dynamic-modification path.
 func (s *Set) flagsData() map[string]any {
 	return map[string]any{
 		"flags": []map[string]any{
@@ -230,9 +222,10 @@ func dirSize(dir string) int64 {
 }
 
 // landArtifact persists a business output (a screenshot or PDF) under
-// files/artifact/<source>/<session>/. It is best-effort: the functional entry
-// (runvm://screenshot/<session>, runvm://pdf/<session>) still reads the latest
-// from memory, so a landing failure never hides the output.
+// resources/<source>/<session>/ on disk (in the artifact store), exposed as
+// runvm://resources/<source>/<session>/<file>. It is best-effort: the
+// functional entry (runvm://resources/<source>/<session>) still reads the
+// latest from memory, so a landing failure never hides the output.
 func (s *Set) landArtifact(source, session, ext string, data []byte) {
 	if s.Artifacts == nil {
 		return

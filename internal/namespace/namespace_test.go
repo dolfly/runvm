@@ -2,134 +2,138 @@ package namespace
 
 import "testing"
 
-func TestParse(t *testing.T) {
+func TestResolveCanonical(t *testing.T) {
 	cases := []struct {
 		uri  string
 		head string
 		rest string
-		ok   bool
-	}{
-		{"runvm://status", "status", "", true},
-		{"runvm://tools", "tools", "", true},
-		{"runvm://files/user/a/b.txt", "files", "user/a/b.txt", true},
-		{"runvm://files/a/b.txt", "files", "a/b.txt", true},
-		{"runvm://files/artifact/screenshot/h5-1/x.png", "files", "artifact/screenshot/h5-1/x.png", true},
-		{"runvm://screenshot/h5-1", "screenshot", "h5-1", true},
-		{"runvm://pdf/h5-2", "pdf", "h5-2", true},
-		{"runvm://gpu", "gpu", "", true},
-		// not runvm://
-		{"http://status", "", "", false},
-		{"runvm://", "", "", false},
-		{"runvm:///", "", "", false},
-		{"", "", "", false},
-	}
-	for _, c := range cases {
-		p, ok := Parse(c.uri)
-		if ok != c.ok {
-			t.Errorf("Parse(%q) ok = %v, want %v", c.uri, ok, c.ok)
-			continue
-		}
-		if !ok {
-			continue
-		}
-		if p.Head != c.head || p.Rest != c.rest {
-			t.Errorf("Parse(%q) = {%q %q}, want {%q %q}", c.uri, p.Head, p.Rest, c.head, c.rest)
-		}
-	}
-}
-
-func TestResolveFiles(t *testing.T) {
-	cases := []struct {
-		uri  string
-		sub  string
-		path string
-		ok   bool
-	}{
-		{"runvm://files/a.txt", "user", "a.txt", true},                // legacy alias
-		{"runvm://files/docs/a.txt", "user", "docs/a.txt", true},      // legacy alias
-		{"runvm://files/user/docs/a.txt", "user", "docs/a.txt", true}, // canonical user
-		{"runvm://files/user", "user", "", true},                      // user root
-		{"runvm://files", "user", "", true},                           // files root
-		{"runvm://files/artifact/screenshot/h5-1/x.png", "artifact", "screenshot/h5-1/x.png", true},
-		{"runvm://files/artifact", "artifact", "", true},
-		{"runvm://status", "", "", false},                          // not files
-		{"runvm://files/artifact2/x", "user", "artifact2/x", true}, // unknown sub → legacy user
-	}
-	for _, c := range cases {
-		p, ok := Parse(c.uri)
-		if !ok {
-			t.Errorf("Parse(%q) not ok", c.uri)
-			continue
-		}
-		sub, path, ok := ResolveFiles(p)
-		if ok != c.ok || sub != c.sub || path != c.path {
-			t.Errorf("ResolveFiles(%q) = (%q, %q, %v), want (%q, %q, %v)", c.uri, sub, path, ok, c.sub, c.path, c.ok)
-		}
-	}
-}
-
-func TestClassifyAndKey(t *testing.T) {
-	cases := []struct {
-		uri  string
 		kind Kind
-		key  string
+		ok   bool
 	}{
-		{"runvm://status", KindSystem, "status"},
-		{"runvm://gpu", KindSystem, "gpu"},
-		{"runvm://flags", KindSystem, "flags"},
-		{"runvm://files/a.txt", KindFilesUser, "files:user"},
-		{"runvm://files/user/a.txt", KindFilesUser, "files:user"},
-		{"runvm://files/artifact/s/a.png", KindFilesArtifact, "files:artifact"},
-		{"runvm://screenshot/h5-1", KindFunctional, "screenshot"},
-		{"runvm://pdf/h5-1", KindFunctional, "pdf"},
-		{"runvm://nope", KindUnknown, ""},
+		// user files
+		{"runvm://user/a/b.txt", "user", "a/b.txt", KindUser, true},
+		{"runvm://user", "user", "", KindUser, true},
+		// resources (business output)
+		{"runvm://resources/screenshot/h5-1", "resources", "screenshot/h5-1", KindResource, true},
+		{"runvm://resources/screenshot/h5-1/123.png", "resources", "screenshot/h5-1/123.png", KindResource, true},
+		{"runvm://resources/pdf/h5-2", "resources", "pdf/h5-2", KindResource, true},
+		// agent
+		{"runvm://agent/tools", "agent", "tools", KindAgent, true},
+		{"runvm://agent/prompts", "agent", "prompts", KindAgent, true},
+		// system
+		{"runvm://system/status", "system", "status", KindSystem, true},
+		{"runvm://system/gpu", "system", "gpu", KindSystem, true},
+		// not runvm:// or empty
+		{"http://x", "", "", KindUnknown, false},
+		{"runvm://", "", "", KindUnknown, false},
+		{"", "", "", KindUnknown, false},
+		{"runvm://nope", "", "", KindUnknown, false},
 	}
 	for _, c := range cases {
-		p, ok := Parse(c.uri)
-		if !ok {
-			t.Errorf("Parse(%q) not ok", c.uri)
+		p, k, ok := Resolve(c.uri)
+		if ok != c.ok {
+			t.Errorf("Resolve(%q) ok = %v, want %v", c.uri, ok, c.ok)
 			continue
 		}
-		if got := Classify(p); got != c.kind {
-			t.Errorf("Classify(%q) = %v, want %v", c.uri, got, c.kind)
+		if !ok {
+			continue
 		}
-		if got := Key(p); got != c.key {
-			t.Errorf("Key(%q) = %q, want %q", c.uri, got, c.key)
+		if p.Head != c.head || p.Rest != c.rest || k != c.kind {
+			t.Errorf("Resolve(%q) = {%q %q %v}, want {%q %q %v}", c.uri, p.Head, p.Rest, k, c.head, c.rest, c.kind)
 		}
 	}
 }
 
-func TestCanonicalFilesURI(t *testing.T) {
+func TestResolveLegacyAliases(t *testing.T) {
 	cases := []struct {
-		sub, path, want string
+		uri  string
+		want string // canonical URI
 	}{
-		{"user", "a.txt", "runvm://files/user/a.txt"},
-		{"artifact", "screenshot/h5-1/x.png", "runvm://files/artifact/screenshot/h5-1/x.png"},
-		{"user", "", "runvm://files/user"},
+		{"runvm://files/a/b.txt", "runvm://user/a/b.txt"},
+		{"runvm://files/a.txt", "runvm://user/a.txt"},
+		{"runvm://status", "runvm://system/status"},
+		{"runvm://tools", "runvm://agent/tools"},
+		{"runvm://screenshot/h5-1", "runvm://resources/screenshot/h5-1"},
+		{"runvm://pdf/h5-2", "runvm://resources/pdf/h5-2"},
 	}
 	for _, c := range cases {
-		if got := CanonicalFilesURI(c.sub, c.path); got != c.want {
-			t.Errorf("CanonicalFilesURI(%q, %q) = %q, want %q", c.sub, c.path, got, c.want)
+		p, _, ok := Resolve(c.uri)
+		if !ok {
+			t.Errorf("Resolve(%q) not ok", c.uri)
+			continue
+		}
+		if got := p.URI(); got != c.want {
+			t.Errorf("Resolve(%q).URI() = %q, want %q", c.uri, got, c.want)
 		}
 	}
 }
 
-func TestOverviewOrder(t *testing.T) {
-	d := Overview()
-	// Reserved paths come first, in order, then files + functional entries.
-	if len(d) != len(Reserved)+3 {
-		t.Fatalf("Overview len = %d, want %d", len(d), len(Reserved)+3)
-	}
-	for i, r := range Reserved {
-		if d[i].Name != r || d[i].Kind != "system" || d[i].Writable {
-			t.Errorf("Overview[%d] = %+v, want system %q read-only", i, d[i], r)
+func TestResolveIdempotent(t *testing.T) {
+	for _, uri := range []string{
+		"runvm://user/a.txt",
+		"runvm://resources/screenshot/h5-1",
+		"runvm://agent/tools",
+		"runvm://system/status",
+	} {
+		p, _, ok := Resolve(uri)
+		if !ok {
+			t.Fatalf("Resolve(%q) not ok", uri)
+		}
+		if got := p.URI(); got != uri {
+			t.Errorf("Resolve(%q).URI() = %q, want unchanged %q", uri, got, uri)
 		}
 	}
-	files := d[len(Reserved)]
-	if files.Name != "files" || files.Kind != "files" || !files.Writable {
-		t.Errorf("files descriptor = %+v", files)
+}
+
+func TestResourceSource(t *testing.T) {
+	cases := []struct {
+		uri    string
+		source string
+		path   string
+		ok     bool
+	}{
+		{"runvm://resources/screenshot/h5-1", "screenshot", "h5-1", true},
+		{"runvm://resources/screenshot/h5-1/x.png", "screenshot", "h5-1/x.png", true},
+		{"runvm://resources/pdf/h5-2", "pdf", "h5-2", true},
+		{"runvm://resources/bogus/x", "", "", false},
+		{"runvm://user/a", "", "", false},
 	}
-	if d[len(Reserved)+1].Name != "screenshot" || d[len(Reserved)+2].Name != "pdf" {
-		t.Errorf("functional descriptors out of order: %+v", d[len(Reserved):])
+	for _, c := range cases {
+		p, _, ok := Resolve(c.uri)
+		if !ok {
+			t.Errorf("Resolve(%q) not ok", c.uri)
+			continue
+		}
+		source, path, ok := ResourceSource(p)
+		if ok != c.ok || source != c.source || path != c.path {
+			t.Errorf("ResourceSource(%q) = (%q, %q, %v), want (%q, %q, %v)", c.uri, source, path, ok, c.source, c.path, c.ok)
+		}
+	}
+}
+
+func TestOverview(t *testing.T) {
+	groups := Overview()
+	if len(groups) != 4 {
+		t.Fatalf("Overview len = %d, want 4", len(groups))
+	}
+	byName := map[string]Group{}
+	for _, g := range groups {
+		byName[g.Name] = g
+	}
+	if !byName["user"].Writable || byName["user"].Kind != "files" {
+		t.Errorf("user group = %+v", byName["user"])
+	}
+	if byName["resources"].Kind != "files" {
+		t.Errorf("resources group = %+v", byName["resources"])
+	}
+	if byName["agent"].Kind != "readonly" || len(byName["agent"].Children) != 2 {
+		t.Errorf("agent group = %+v", byName["agent"])
+	}
+	if byName["system"].Kind != "readonly" || len(byName["system"].Children) != len(SystemReserved) {
+		t.Errorf("system group = %+v", byName["system"])
+	}
+	// Order: user, resources, agent, system.
+	if groups[0].Name != "user" || groups[1].Name != "resources" || groups[2].Name != "agent" || groups[3].Name != "system" {
+		t.Errorf("overview order = %v", groups)
 	}
 }

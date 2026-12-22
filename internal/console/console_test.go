@@ -172,7 +172,7 @@ func TestConsoleUploadThenListAndRead(t *testing.T) {
 	found := false
 	for _, item := range list["resources"].([]any) {
 		entry := item.(map[string]any)
-		if entry["uri"] == "runvm://files/user/docs/hello.txt" {
+		if entry["uri"] == "runvm://user/docs/hello.txt" {
 			found = true
 			if entry["writable"] != true {
 				t.Errorf("writable flag = %v", entry["writable"])
@@ -418,7 +418,7 @@ func TestResourceListCarriesSha256AndModTime(t *testing.T) {
 	found := false
 	for _, item := range list["resources"].([]any) {
 		entry := item.(map[string]any)
-		if entry["uri"] != "runvm://files/user/docs/report.json" {
+		if entry["uri"] != "runvm://user/docs/report.json" {
 			continue
 		}
 		found = true
@@ -453,22 +453,29 @@ func TestResourceNamespacesGrouped(t *testing.T) {
 	if !ok {
 		t.Fatalf("/api/resources has no namespaces grouping: %v", list)
 	}
-	seen := map[string]bool{}
+	if len(namespaces) != 4 {
+		t.Fatalf("namespaces = %d groups, want 4 (user/resources/agent/system): %v", len(namespaces), namespaces)
+	}
+	byName := map[string]map[string]any{}
 	for _, item := range namespaces {
 		entry := item.(map[string]any)
-		seen[entry["name"].(string)] = true
-		if entry["writable"] != false {
-			t.Errorf("system namespace %v writable = %v, want false", entry["name"], entry["writable"])
-		}
+		byName[entry["name"].(string)] = entry
 	}
-	for _, want := range []string{"status", "resources", "monitor", "sessions", "profiles", "tools", "flags", "gpu"} {
-		if !seen[want] {
-			t.Errorf("namespaces missing reserved path %q: %v", want, seen)
+	if byName["user"]["writable"] != true {
+		t.Errorf("user group writable = %v, want true", byName["user"]["writable"])
+	}
+	// agent/ and system/ are read-only groups with children.
+	for _, g := range []string{"agent", "system"} {
+		if byName[g]["kind"] != "readonly" {
+			t.Errorf("%s group kind = %v, want readonly", g, byName[g]["kind"])
+		}
+		if _, ok := byName[g]["children"].([]any); !ok {
+			t.Errorf("%s group has no children: %v", g, byName[g])
 		}
 	}
 
 	// Each reserved path is readable and returns structured JSON.
-	for _, uri := range []string{"runvm://gpu", "runvm://monitor", "runvm://sessions", "runvm://flags", "runvm://resources"} {
+	for _, uri := range []string{"runvm://system/gpu", "runvm://system/monitor", "runvm://system/sessions", "runvm://system/flags", "runvm://system/status", "runvm://agent/tools", "runvm://agent/prompts"} {
 		_, read := doReq(t, http.MethodGet, ts.URL+"/api/resources/read?uri="+url.QueryEscape(uri), cookie, nil, "")
 		if read["text"] == nil && read["blob"] == nil {
 			t.Errorf("read %s returned no content: %v", uri, read)

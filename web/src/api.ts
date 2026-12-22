@@ -94,8 +94,17 @@ export interface ResourceEntry {
   mod_time?: string;
 }
 
-// NamespaceEntry is one read-only system path in the resource browser tree.
+// NamespaceEntry is one top-level group in the resource browser tree: a file
+// group (user, resources) or a read-only group (agent, system) with children.
 export interface NamespaceEntry {
+  name: string;
+  kind: "files" | "readonly";
+  writable: boolean;
+  children?: NamespaceChild[];
+}
+
+// NamespaceChild is one read-only node under agent/ or system/.
+export interface NamespaceChild {
   uri: string;
   name: string;
   description?: string;

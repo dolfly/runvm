@@ -1,11 +1,13 @@
-// Package namespace defines the runvm:// resource namespace: the set of
-// reserved system paths (read-only, live JSON/metadata) and the files prefix
-// that maps onto real filesystem roots. It is the single place that knows
-// which runvm:// URIs exist and how they are classified, so the MCP catalog,
-// the console resource browser and the artifact landing all agree.
+// Package namespace defines the runvm:// resource namespace. The top level is
+// four categories, agreed with dolfly (DO-715): user, resources, agent and
+// system. Every URI is resolved through here, so the MCP catalog, the console
+// resource browser and the artifact landing all agree on one layout.
 //
-// The scheme mirrors chrome://: the first path segment selects a namespace,
-// everything after it is the path inside that namespace.
+//	runvm://
+//	├── user/        user files (upload/edit)         — old runvm://files/<path> ≡ runvm://user/<path>
+//	├── resources/   business output (referenceable)  — screenshot/<session>, pdf/<session>
+//	├── agent/       agent capabilities (read-only)   — tools/, prompts/
+//	└── system/      system built-ins (read-only)     — status, monitor, sessions, profiles, flags, gpu
 package namespace
 
 import "strings"
@@ -14,125 +16,118 @@ const (
 	// Scheme is the runvm:// URI scheme.
 	Scheme = "runvm"
 
-	// FilesHead is the unified files prefix. Every real on-disk file is
-	// addressed under it, either as user content or as a business artifact.
-	FilesHead = "files"
+	// The four top-level heads.
+	HeadUser      = "user"
+	HeadResources = "resources"
+	HeadAgent     = "agent"
+	HeadSystem    = "system"
 
-	// FilesUser and FilesArtifact are the two sub-namespaces of FilesHead.
-	FilesUser     = "user"
-	FilesArtifact = "artifact"
-
-	// ScreenshotHead and PDFHead are functional entry points that read the
-	// most recent output of a session. They are not files and not in the
-	// reserved list: they are shortcuts onto the latest artifact.
-	ScreenshotHead = "screenshot"
-	PDFHead        = "pdf"
+	// Resource sources under resources/.
+	SourceScreenshot = "screenshot"
+	SourcePDF        = "pdf"
 )
 
-// Reserved is the canonical list of system reserved paths, in presentation
-// order. Every one is read-only and returns live JSON/metadata. Adding one
-// here makes it appear in the namespace overview and the console tree; its
-// data provider is registered by the catalog.
-var Reserved = []string{
-	"status",
-	"resources",
-	"monitor",
-	"sessions",
-	"profiles",
-	"tools",
-	"flags",
-	"gpu",
-}
+// SystemReserved are the read-only built-ins under system/, in presentation
+// order.
+var SystemReserved = []string{"status", "monitor", "sessions", "profiles", "flags", "gpu"}
 
-// Kind classifies a runvm:// URI family.
+// AgentReserved are the read-only capabilities under agent/, in presentation
+// order.
+var AgentReserved = []string{"tools", "prompts"}
+
+// ResourceSources are the business-output sources under resources/, in
+// presentation order.
+var ResourceSources = []string{SourceScreenshot, SourcePDF}
+
+// Heads returns the four top-level heads in presentation order.
+func Heads() []string { return []string{HeadUser, HeadResources, HeadAgent, HeadSystem} }
+
+// Kind classifies a resolved URI.
 type Kind int
 
 const (
-	// KindUnknown is anything that does not parse as a runvm:// URI or is not
-	// a recognised namespace.
+	// KindUnknown is a non-runvm:// URI or an unrecognised head.
 	KindUnknown Kind = iota
-	// KindSystem is a reserved system path (read-only, live JSON).
+	// KindUser is a writable user file (runvm://user/<path>).
+	KindUser
+	// KindResource is a business output (runvm://resources/<source>/<path>).
+	KindResource
+	// KindAgent is a read-only capability (runvm://agent/<name>).
+	KindAgent
+	// KindSystem is a read-only built-in (runvm://system/<name>).
 	KindSystem
-	// KindFilesUser is a writable user file (runvm://files/user/<path>).
-	KindFilesUser
-	// KindFilesArtifact is a business output (runvm://files/artifact/<source>/<path>).
-	KindFilesArtifact
-	// KindFunctional is a latest-output shortcut (screenshot/pdf).
-	KindFunctional
 )
 
-// Parts is a parsed runvm:// URI: the namespace head and the path after it.
+// Parts is a parsed, canonical runvm:// URI: the canonical head and the
+// /-separated remainder after it.
 type Parts struct {
-	Head string // first path segment, e.g. "files" or "status"
-	Rest string // remainder, /-separated, no leading slash
+	Head string
+	Rest string
 }
 
-// Parse splits uri into its namespace head and the remainder. It returns
-// ok=false for anything that is not a runvm:// URI with a non-empty head.
-func Parse(uri string) (Parts, bool) {
-	const prefix = Scheme + "://"
-	if !strings.HasPrefix(uri, prefix) {
-		return Parts{}, false
-	}
-	rest := strings.TrimPrefix(uri, prefix)
-	rest = strings.TrimPrefix(rest, "/")
-	if rest == "" {
-		return Parts{}, false
-	}
-	head := rest
-	path := ""
-	if i := strings.IndexByte(rest, '/'); i >= 0 {
-		head = rest[:i]
-		path = strings.TrimPrefix(rest[i+1:], "/")
-	}
-	if head == "" {
-		return Parts{}, false
-	}
-	return Parts{Head: head, Rest: path}, true
-}
-
-// IsReserved reports whether head is one of the reserved system paths.
-func IsReserved(head string) bool {
-	for _, r := range Reserved {
-		if r == head {
-			return true
-		}
-	}
-	return false
-}
-
-// Classify maps a parsed URI to its namespace kind.
-func Classify(p Parts) Kind {
-	switch p.Head {
-	case FilesHead:
-		sub, _, ok := ResolveFiles(p)
-		if !ok {
-			return KindUnknown
-		}
-		if sub == FilesArtifact {
-			return KindFilesArtifact
-		}
-		return KindFilesUser
-	case ScreenshotHead, PDFHead:
-		return KindFunctional
-	default:
-		if IsReserved(p.Head) {
-			return KindSystem
-		}
-		return KindUnknown
-	}
-}
-
-// ResolveFiles maps a files-family URI onto (sub-namespace, path). The legacy
-// form files/<path> is an alias for files/user/<path>: runvm_upload and
-// runvm_write keep returning the short form, and it must keep resolving to the
-// same file. It returns ok=false when p.Head is not FilesHead.
-func ResolveFiles(p Parts) (sub, path string, ok bool) {
-	if p.Head != FilesHead {
-		return "", "", false
-	}
+// URI renders the canonical URI for p.
+func (p Parts) URI() string {
 	if p.Rest == "" {
-		return FilesUser, "", true
+		return Scheme + "://" + p.Head
+	}
+	return Scheme + "://" + p.Head + "/" + p.Rest
+}
+
+// Resolve parses uri and normalises the legacy aliases to their canonical
+// head:
+//
+//	files/<path>        -> user/<path>
+//	status              -> system/status
+//	tools               -> agent/tools
+//	screenshot/<session> -> resources/screenshot/<session>
+//	pdf/<session>       -> resources/pdf/<session>
+//
+// It returns ok=false for anything that is not a runvm:// URI with a recognised
+// head. Resolve is idempotent: a canonical URI resolves to itself.
+func Resolve(uri string) (Parts, Kind, bool) {
+	head, rest, ok := split(uri)
+	if !ok {
+		return Parts{}, KindUnknown, false
+	}
+	switch head {
+	case "files":
+		head = HeadUser
+	case "status":
+		head, rest = HeadSystem, join("status", rest)
+	case "tools":
+		head, rest = HeadAgent, join("tools", rest)
+	case SourceScreenshot:
+		head, rest = HeadResources, join(SourceScreenshot, rest)
+	case SourcePDF:
+		head, rest = HeadResources, join(SourcePDF, rest)
+	}
+	p := Parts{Head: head, Rest: rest}
+	switch head {
+	case HeadUser:
+		return p, KindUser, true
+	case HeadResources:
+		return p, KindResource, true
+	case HeadAgent:
+		return p, KindAgent, true
+	case HeadSystem:
+		return p, KindSystem, true
+	default:
+		return Parts{}, KindUnknown, false
+	}
+}
+
+// Key returns the namespace grouping key for a resolved URI: the canonical
+// head. The console tree groups by it; the finer sub-path (screenshot/pdf,
+// tools/prompts, status/…) is carried in Rest.
+func Key(p Parts) string { return p.Head }
+
+// ResourceSource splits a resources/ remainder into its source (screenshot or
+// pdf) and the path after it (the session, optionally followed by a landed
+// file name). ok=false when the head is not resources/ or the source is
+// unknown.
+func ResourceSource(p Parts) (source, path string, ok bool) {
+	if p.Head != HeadResources || p.Rest == "" {
+		return "", "", false
 	}
 	seg := p.Rest
 	tail := ""
@@ -141,61 +136,63 @@ func ResolveFiles(p Parts) (sub, path string, ok bool) {
 		tail = strings.TrimPrefix(p.Rest[i+1:], "/")
 	}
 	switch seg {
-	case FilesUser, FilesArtifact:
+	case SourceScreenshot, SourcePDF:
 		return seg, tail, true
 	default:
-		// Legacy: files/<path> means files/user/<path>.
-		return FilesUser, p.Rest, true
+		return "", "", false
 	}
 }
 
-// Key returns the grouping key for a parsed URI: the reserved head for system
-// paths, "files:user" or "files:artifact" for files, and "screenshot"/"pdf"
-// for functional entries. It returns "" when the URI is not recognised.
-func Key(p Parts) string {
-	switch Classify(p) {
-	case KindSystem:
-		return p.Head
-	case KindFilesUser:
-		return FilesHead + ":" + FilesUser
-	case KindFilesArtifact:
-		return FilesHead + ":" + FilesArtifact
-	case KindFunctional:
-		return p.Head
-	default:
-		return ""
+// CanonicalURI returns the canonical URI for a head + remainder.
+func CanonicalURI(head, rest string) string { return Parts{Head: head, Rest: rest}.URI() }
+
+// Group describes one top-level namespace group for the overview and the
+// console tree. Kind is "files" (a browsable file tree: user, resources) or
+// "readonly" (a list of read-only sub-nodes: agent, system).
+type Group struct {
+	Name     string   `json:"name"`
+	Kind     string   `json:"kind"`
+	Writable bool     `json:"writable"`
+	Children []string `json:"children,omitempty"`
+}
+
+// Overview returns the four groups in presentation order. agent and system
+// carry their sub-node names; resources carries its two sources.
+func Overview() []Group {
+	return []Group{
+		{Name: HeadUser, Kind: "files", Writable: true},
+		{Name: HeadResources, Kind: "files", Children: append([]string(nil), ResourceSources...)},
+		{Name: HeadAgent, Kind: "readonly", Children: append([]string(nil), AgentReserved...)},
+		{Name: HeadSystem, Kind: "readonly", Children: append([]string(nil), SystemReserved...)},
 	}
 }
 
-// CanonicalFilesURI returns the canonical runvm://files/<sub>/<path> URI for a
-// file stored under sub (user or artifact).
-func CanonicalFilesURI(sub, path string) string {
-	if path == "" {
-		return Scheme + "://" + FilesHead + "/" + sub
+// split parses uri into its first path segment and the remainder, or ok=false
+// when it is not a runvm:// URI with a non-empty head.
+func split(uri string) (head, rest string, ok bool) {
+	const prefix = Scheme + "://"
+	if !strings.HasPrefix(uri, prefix) {
+		return "", "", false
 	}
-	return Scheme + "://" + FilesHead + "/" + sub + "/" + path
+	r := strings.TrimPrefix(uri, prefix)
+	r = strings.TrimPrefix(r, "/")
+	if r == "" {
+		return "", "", false
+	}
+	head = r
+	if i := strings.IndexByte(r, '/'); i >= 0 {
+		head = r[:i]
+		rest = strings.TrimPrefix(r[i+1:], "/")
+	}
+	if head == "" {
+		return "", "", false
+	}
+	return head, rest, true
 }
 
-// Descriptor describes one namespace group for the overview and the console
-// tree. Kind is "system", "files" or "functional".
-type Descriptor struct {
-	Name     string `json:"name"`
-	Kind     string `json:"kind"`
-	Writable bool   `json:"writable"`
-}
-
-// Overview returns the canonical namespace descriptors in presentation order:
-// the reserved system paths first, then the files prefix, then the functional
-// entry points.
-func Overview() []Descriptor {
-	out := make([]Descriptor, 0, len(Reserved)+3)
-	for _, r := range Reserved {
-		out = append(out, Descriptor{Name: r, Kind: "system"})
+func join(a, b string) string {
+	if b == "" {
+		return a
 	}
-	out = append(out,
-		Descriptor{Name: FilesHead, Kind: "files", Writable: true},
-		Descriptor{Name: ScreenshotHead, Kind: "functional"},
-		Descriptor{Name: PDFHead, Kind: "functional"},
-	)
-	return out
+	return a + "/" + b
 }
