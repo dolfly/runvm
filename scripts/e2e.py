@@ -200,16 +200,23 @@ def main():
 
     resources = c.request("resources/list")["result"]["resources"]
     uris = {r["uri"] for r in resources}
-    ok = {"runvm://tools", "runvm://status"} <= uris
+    ok = {"runvm://agent/tools", "runvm://system/status"} <= uris
     print(f"{'ok  ' if ok else 'FAIL'} resources: {sorted(uris)}")
     if not ok:
         FAILED.append(f"resources: {sorted(uris)}")
 
-    status = c.request("resources/read", {"uri": "runvm://status"})
+    # system/status is readable, and the legacy runvm://status alias reads the
+    # same document (DO-716: old URIs are read aliases, no longer listed).
+    status = c.request("resources/read", {"uri": "runvm://system/status"})
     ok = "contents" in status["result"]
     print(f"{'ok  ' if ok else 'FAIL'} status resource readable")
     if not ok:
         FAILED.append("status resource unreadable")
+    legacy_status = c.request("resources/read", {"uri": "runvm://status"})
+    ok = legacy_status.get("result") == status.get("result")
+    print(f"{'ok  ' if ok else 'FAIL'} legacy runvm://status reads the same document")
+    if not ok:
+        FAILED.append("legacy status alias diverged")
 
     prompts = c.request("prompts/list")["result"]["prompts"]
     names = {p["name"] for p in prompts}
@@ -263,8 +270,11 @@ def main():
     if not ok:
         FAILED.append(f"pdf file: {len(data)} bytes, header {data[:8]!r}")
     uris = {r["uri"] for r in c.request("resources/list")["result"]["resources"]}
-    ok = f"runvm://pdf/{sid}" in uris
-    print(f"{'ok  ' if ok else 'FAIL'} pdf resource listed: runvm://pdf/{sid}")
+    # DO-716: the pdf is listed under resources/, either as the functional
+    # latest entry (resources/pdf/<sid>) or as the landed file
+    # (resources/pdf/<sid>/<file>).
+    ok = any(u == f"runvm://resources/pdf/{sid}" or u.startswith(f"runvm://resources/pdf/{sid}/") for u in uris)
+    print(f"{'ok  ' if ok else 'FAIL'} pdf resource listed: runvm://resources/pdf/{sid}[…]")
     if not ok:
         FAILED.append(f"pdf resource missing from {sorted(uris)}")
     if os.path.exists(pdf_path):
