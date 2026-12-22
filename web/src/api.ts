@@ -190,10 +190,10 @@ export function blobURL(b64: string, mime: string): string {
   return URL.createObjectURL(blob);
 }
 
-// loadTools reads the runvm://tools catalog through resources/read, so the tool
-// pages can never drift from what the MCP server actually advertises.
+// loadTools reads the runvm://agent/tools catalog through resources/read, so the
+// tool pages can never drift from what the MCP server actually advertises.
 export async function loadTools(): Promise<ToolInfo[]> {
-  const r = await api.read("runvm://tools");
+  const r = await api.read("runvm://agent/tools");
   const parsed = JSON.parse(r.text || "{}");
   return (parsed.tools || []) as ToolInfo[];
 }
