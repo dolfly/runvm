@@ -491,7 +491,7 @@ func TestSPADeepLinksServeShell(t *testing.T) {
 
 	// The per-page routes must render the shell, not a Go 404, so a refresh or
 	// a shared deep link works without any server-side routing table.
-	for _, path := range []string{"/", "/index.html", "/resources", "/resources/tools", "/resources/screenshots", "/resources/files", "/debug"} {
+	for _, path := range []string{"/", "/index.html", "/sessions", "/resources", "/resources/tools", "/resources/screenshots", "/resources/files", "/debug"} {
 		resp, err := http.Get(ts.URL + path)
 		if err != nil {
 			t.Fatal(err)

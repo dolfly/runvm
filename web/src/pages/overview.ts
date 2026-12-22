@@ -3,6 +3,7 @@ import { api, Status } from "../api";
 import { t } from "../i18n";
 import { fmtCount } from "../format";
 import { pill, errorState, dialog } from "../ui";
+import { go } from "../router";
 
 export function renderOverview(): HTMLElement {
   const root = el("div", { class: "page" });
@@ -48,6 +49,23 @@ export function renderOverview(): HTMLElement {
   function draw(st: Status) {
     body.replaceChildren();
 
+    // KPI cards (runvm://system/monitor counters, live via the 3s poll).
+    const kpi = el("div", { class: "kpi-grid" });
+    kpi.appendChild(kpiCard(
+      t("overview.kpi.active"),
+      fmtCount(st.monitor.active_sessions),
+      `android ${fmtCount(st.android.sessions)} · ios ${fmtCount(st.ios.sessions)} · h5 ${fmtCount(st.h5.sessions)}`,
+    ));
+    kpi.appendChild(kpiCard(t("overview.kpi.total_sessions"), fmtCount(st.monitor.total_sessions), t("overview.kpi.total_sessions_sub")));
+    kpi.appendChild(kpiCard(t("overview.kpi.total_calls"), fmtCount(st.monitor.total_calls), t("overview.kpi.total_calls_sub")));
+    const reclaimedCard = kpiCard(t("overview.kpi.reclaimed"), fmtCount(st.monitor.reclaimed), t("overview.kpi.reclaimed_sub"));
+    if (st.monitor.reclaimed > 0) {
+      reclaimedCard.appendChild(el("div", { class: "kpi-link" },
+        el("button", { class: "btn link sm", onclick: () => showReclaimed(st.reclaimed) }, t("action.view_reclaimed"))));
+    }
+    kpi.appendChild(reclaimedCard);
+    body.appendChild(kpi);
+
     const backendsTitle = el("div", { class: "section-title" }, t("page.overview.backends"));
     const backendGrid = el("div", { class: "card-grid" });
     backendGrid.appendChild(backendCard("android", st.android.sessions, st.android.assets_ok, st.android.assets));
@@ -60,42 +78,19 @@ export function renderOverview(): HTMLElement {
     const limitGrid = el("div", { class: "card-grid" });
     limitGrid.appendChild(limitCard(t("meta.session_limit"), st.limits.max_sessions === 0 ? t("meta.unlimited") : fmtCount(st.limits.max_sessions)));
     limitGrid.appendChild(limitCard(t("meta.idle_timeout"), st.limits.idle_timeout));
-    const reclaimed = st.reclaimed?.length ?? 0;
-    const reclaimedCard = limitCard(t("meta.reclaimed"), fmtCount(reclaimed));
-    if (reclaimed > 0) {
-      const link = el("button", { class: "btn link", onclick: () => showReclaimed(st.reclaimed) }, t("action.view_reclaimed"));
-      reclaimedCard.appendChild(link);
-    }
-    limitGrid.appendChild(reclaimedCard);
     body.appendChild(limitsTitle);
     body.appendChild(limitGrid);
 
-    const sessionsTitle = el("div", { class: "section-title row" });
-    sessionsTitle.appendChild(document.createTextNode(t("page.overview.sessions")));
-    sessionsTitle.appendChild(el("span", { class: "spacer" }));
-    const filterSel = el("select", { class: "select sm" });
-    for (const [v, label] of [
-      ["all", t("overview.filter_all")],
-      ["android", "android"],
-      ["ios", "ios"],
-      ["h5", "h5"],
-    ] as [string, string][]) {
-      const o = el("option", { value: v }, label) as HTMLOptionElement;
-      if (v === filter) o.selected = true;
-      filterSel.appendChild(o);
-    }
-    filterSel.addEventListener("change", () => {
-      filter = filterSel.value;
-      body.replaceChildren();
-      void load();
-    });
-    sessionsTitle.appendChild(filterSel);
-    const sessionsTable = buildSessionsTable(st);
-    body.appendChild(sessionsTitle);
-    body.appendChild(sessionsTable);
-
     // version footer
     body.appendChild(el("div", { class: "page-foot mono" }, `runvm ${st.version} · go${st.go} ${st.os}/${st.arch}`));
+  }
+
+  function kpiCard(label: string, value: string, sub: string): HTMLElement {
+    const card = el("div", { class: "card kpi-card" });
+    card.appendChild(el("div", { class: "kpi-label" }, label));
+    card.appendChild(el("div", { class: "kpi-value mono" }, value));
+    if (sub) card.appendChild(el("div", { class: "kpi-sub mono" }, sub));
+    return card;
   }
 
   function backendCard(name: string, sessions: number, ok: boolean, note: string): HTMLElement {
@@ -108,7 +103,7 @@ export function renderOverview(): HTMLElement {
     card.appendChild(top);
     card.appendChild(el("div", { class: "backend-count mono" }, fmtCount(sessions)));
     card.appendChild(el("div", { class: "backend-note", title: note }, note || "—"));
-    const link = el("button", { class: "btn link sm", onclick: () => filterBy(name) }, t("action.view_sessions") + " →");
+    const link = el("button", { class: "btn link sm", onclick: () => go(`/sessions?backend=${name}`) }, t("action.view_sessions") + " →");
     card.appendChild(el("div", { class: "backend-link" }, link));
     return card;
   }
@@ -118,53 +113,6 @@ export function renderOverview(): HTMLElement {
     card.appendChild(el("div", { class: "meta" }, label));
     card.appendChild(el("div", { class: "limit-value mono" }, value));
     return card;
-  }
-
-  function buildSessionsTable(st: Status): HTMLElement {
-    const rows: { backend: string; session: string; pool: string; engines: string; target: string }[] = [];
-    for (const a of st.sessions.android) {
-      rows.push({ backend: "android", session: a.session, pool: fmtCount(a.pool), engines: `${a.engines.in_use} / ${a.engines.idle} / ${a.engines.created}`, target: "—" });
-    }
-    for (const id of st.sessions.ios) {
-      rows.push({ backend: "ios", session: id, pool: "—", engines: "—", target: "—" });
-    }
-    for (const h of st.sessions.h5) {
-      rows.push({ backend: "h5", session: h.session, pool: "—", engines: "—", target: h.target });
-    }
-    const shown = rows.filter((r) => filter === "all" || r.backend === filter);
-
-    if (shown.length === 0) {
-      const empty = el("div", { class: "state" }, el("div", { class: "title" }, t("empty.sessions.title")));
-      return empty;
-    }
-
-    const table = el("table", { class: "table" });
-    const thead = el("thead", {}, el("tr", {},
-      el("th", {}, t("table.col.backend")),
-      el("th", {}, t("table.col.session")),
-      el("th", {}, t("table.col.target")),
-      el("th", {}, t("table.col.pool")),
-      el("th", {}, t("table.col.engines")),
-    ));
-    const tbody = el("tbody");
-    for (const r of shown) {
-      tbody.appendChild(el("tr", {},
-        el("td", { class: "mono" }, r.backend),
-        el("td", { class: "mono" }, r.session),
-        el("td", { class: "mono", title: r.target }, r.target),
-        el("td", { class: "num" }, r.pool),
-        el("td", { class: "mono" }, r.engines),
-      ));
-    }
-    table.appendChild(thead);
-    table.appendChild(tbody);
-    return table;
-  }
-
-  function filterBy(b: string) {
-    filter = b;
-    body.replaceChildren();
-    void load();
   }
 
   function showReclaimed(list: Status["reclaimed"]) {
@@ -186,7 +134,6 @@ export function renderOverview(): HTMLElement {
     dialog(t("meta.reclaimed"), table, [el("button", { class: "btn ghost", onclick: () => {} }, t("action.close"))]);
   }
 
-  let filter = "all";
   const timer = setInterval(() => {
     if (!document.body.contains(root)) {
       clearInterval(timer);

@@ -50,6 +50,9 @@ type Set struct {
 	reclaimMu sync.Mutex
 	reclaimed []Reclaimed
 
+	metricsMu sync.Mutex
+	metrics   Metrics
+
 	// Resources is the writable resource store behind runvm://files/ URIs and
 	// the runvm_upload / runvm_write tools. It may be nil, in which case the
 	// upload/write tools answer with a clear error instead of pretending to
@@ -97,6 +100,15 @@ type Reclaimed struct {
 	At      string `json:"at"`
 }
 
+// Metrics holds the lightweight in-memory counters behind runvm://system/monitor
+// and the overview KPI cards (DO-717): sessions opened through the open tools and
+// successful tools/call round-trips in this process's lifetime. They are reset on
+// restart — they describe this run, not the durable ledger.
+type Metrics struct {
+	TotalSessions int64 `json:"total_sessions"`
+	TotalCalls    int64 `json:"total_calls"`
+}
+
 // New builds the MCP server and the session set it operates on.
 func New(version string, limits Limits) (*mcp.Server, *Set) {
 	s := &Set{
@@ -110,6 +122,15 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 	// live set without either side knowing about the other's internals.
 	s.wirePersistence()
 	srv := mcp.NewServer("runvm", version)
+	// The overview's "累计调用" counter counts successful tools/call round-trips,
+	// whatever transport they arrive on: the observer fires in callTool after the
+	// handler returns, so the stdio transport, the HTTP console debug page and the
+	// tests all feed the same counter.
+	srv.SetCallObserver(func(_ string, err error) {
+		if err == nil {
+			s.recordCall()
+		}
+	})
 
 	srv.Add(mcp.Tool{
 		Name: "runvm_status",
@@ -840,6 +861,29 @@ conversation stays light.`, task, open, steps), nil
 	})
 }
 
+// recordSession counts one session opened through the open tools. A restored
+// session (an h5_open resuming a recorded id) is not counted: it is the same
+// session coming back, not a new one.
+func (s *Set) recordSession() {
+	s.metricsMu.Lock()
+	s.metrics.TotalSessions++
+	s.metricsMu.Unlock()
+}
+
+// recordCall counts one successful tools/call (a handler that returned nil).
+func (s *Set) recordCall() {
+	s.metricsMu.Lock()
+	s.metrics.TotalCalls++
+	s.metricsMu.Unlock()
+}
+
+// metricsSnapshot returns a copy of the in-memory counters.
+func (s *Set) metricsSnapshot() Metrics {
+	s.metricsMu.Lock()
+	defer s.metricsMu.Unlock()
+	return s.metrics
+}
+
 // reserved reports whether another session would exceed the configured cap.
 // It first sweeps dead h5 sessions, so a page that died quietly does not keep
 // holding a slot against the next h5_open.
@@ -1167,6 +1211,7 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 			"h5":      s.h5Details(),
 		},
 		"reclaimed":   s.reclaimedSnapshot(),
+		"monitor":     s.monitorData(),
 		"persistence": s.persistenceStatus(),
 		"policy":      s.policyStatus(),
 	}, nil
@@ -1343,6 +1388,7 @@ func (s *Set) androidOpen(ctx context.Context, raw json.RawMessage) (any, error)
 	}
 	mcp.Notify(ctx, 0.9, fmt.Sprintf("android_open: %d engine(s) ready", sess.PoolSize()))
 	id := s.Android.Add(sess)
+	s.recordSession()
 
 	out := map[string]any{
 		"session": id,
@@ -1468,6 +1514,7 @@ func (s *Set) iosOpen(ctx context.Context, raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	sessID := s.IOS.Add(sess)
+	s.recordSession()
 	// A parse failure must not be indistinguishable from "this dylib has none".
 	// The session booted either way, so the errors are reported as fields and
 	// the rest of the result is still usable.
@@ -1821,6 +1868,7 @@ func (s *Set) h5Open(ctx context.Context, raw json.RawMessage) (any, error) {
 	}
 	if id == "" {
 		id = s.H5.Add(sess)
+		s.recordSession()
 	}
 	s.watchH5(id, sess)
 	if a.Webbrain != nil && *a.Webbrain {

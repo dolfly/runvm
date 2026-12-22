@@ -87,14 +87,15 @@ func (s *Set) registerNamespaceResources(srv *mcp.Server) {
 	})
 }
 
-// monitorData is the runvm://system/monitor document. The live session count
-// and the reclaim count are real; the cumulative counters are reserved
-// placeholders that the metrics task fills in.
+// monitorData is the runvm://system/monitor document: the live session count
+// and the reclaim count, plus the cumulative session and call counters this
+// process has accumulated (DO-717).
 func (s *Set) monitorData() map[string]any {
+	m := s.metricsSnapshot()
 	return map[string]any{
 		"active_sessions": s.Android.Len() + s.IOS.Len() + s.H5.Len(),
-		"total_sessions":  0, // reserved: filled by the metrics task
-		"total_calls":     0, // reserved: filled by the metrics task
+		"total_sessions":  m.TotalSessions,
+		"total_calls":     m.TotalCalls,
 		"reclaimed":       len(s.reclaimedSnapshot()),
 	}
 }

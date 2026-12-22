@@ -5,6 +5,7 @@ import { lang, setLang, onLang, t } from "./i18n";
 import { currentRoute, isResourcesRoute, go, onNavigate, start, Route } from "./router";
 import { renderLogin } from "./pages/login";
 import { renderOverview } from "./pages/overview";
+import { renderSessions } from "./pages/sessions";
 import { renderSearch } from "./pages/search";
 import { renderTools } from "./pages/tools";
 import { renderScreenshots } from "./pages/screenshots";
@@ -35,6 +36,7 @@ function renderTopbar(route: Route): HTMLElement {
   const nav = el("nav", { class: "nav" });
   const items: [string, string, Route][] = [
     [t("nav.overview"), "/", "/"],
+    [t("nav.sessions"), "/sessions", "/sessions"],
     [t("nav.resources"), "/resources", "/resources"],
     [t("nav.debug"), "/debug", "/debug"],
   ];
@@ -96,6 +98,7 @@ function renderSidebar(route: Route): HTMLElement {
 function renderPage(route: Route): HTMLElement {
   switch (route) {
     case "/": return renderOverview();
+    case "/sessions": return renderSessions();
     case "/resources": return renderSearch();
     case "/resources/tools": return renderTools();
     case "/resources/screenshots": return renderScreenshots();
