@@ -381,6 +381,22 @@ func TestMkdir(t *testing.T) {
 	}
 }
 
+func TestMkdirSymlinkEscapeRejected(t *testing.T) {
+	s := newStore(t)
+	outside := t.TempDir()
+	// A symlink inside the root pointing at an outside directory.
+	if err := os.Symlink(outside, filepath.Join(s.root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// Mkdir through it must be refused, not followed.
+	if err := s.Mkdir("link/sub"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Mkdir through symlink dir err = %v, want ErrTraversal", err)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "sub")); err == nil {
+		t.Error("Mkdir created a directory outside the root via a symlink")
+	}
+}
+
 func TestDefaultDirEnvUnset(t *testing.T) {
 	// DefaultDir is a bare relative name, not an absolute path: the caller
 	// (main) joins it with the working directory, or uses it as-is.

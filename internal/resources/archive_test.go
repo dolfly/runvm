@@ -285,6 +285,57 @@ func TestArchiveTarSymlinkSkipped(t *testing.T) {
 	}
 }
 
+func TestArchiveGzSelfOverwriteRejected(t *testing.T) {
+	s := newStore(t)
+	// A gzip stream stored under a misleading .zip name: extracting into the
+	// same directory must not overwrite the source archive.
+	raw := makeGz(t, "gunzipped")
+	writeStore(t, s, "foo.zip", raw)
+
+	if _, err := s.ArchiveExtract("foo.zip", "."); err == nil {
+		t.Error("ArchiveExtract gzip-as-.zip = nil error, want self-overwrite rejection")
+	}
+	// The source archive must be untouched (still the raw gzip bytes).
+	got, err := s.Read("foo.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, raw) {
+		t.Error("source archive was overwritten by extraction")
+	}
+	// No de-suffixed output file may have been written.
+	if _, err := s.Read("foo"); err == nil {
+		t.Error("extract wrote an output file despite self-overwrite rejection")
+	}
+}
+
+func TestArchiveGzCaseInsensitiveSuffix(t *testing.T) {
+	s := newStore(t)
+	writeStore(t, s, "notes.GZ", makeGz(t, "uppercase"))
+
+	list, err := s.ArchiveList("notes.GZ")
+	if err != nil {
+		t.Fatalf("ArchiveList: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "notes" {
+		t.Fatalf("list = %v, want single entry notes (case-insensitive .gz strip)", list)
+	}
+	n, err := s.ArchiveExtract("notes.GZ", ".")
+	if err != nil {
+		t.Fatalf("ArchiveExtract: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("extracted = %d, want 1", n)
+	}
+	got, err := s.Read("notes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "uppercase" {
+		t.Errorf("extracted content = %q", got)
+	}
+}
+
 func TestArchiveUnsupportedFormat(t *testing.T) {
 	s := newStore(t)
 	writeStore(t, s, "plain.txt", []byte("not an archive"))

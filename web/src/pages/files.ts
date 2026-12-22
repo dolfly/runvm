@@ -231,7 +231,12 @@ export function renderFiles(): HTMLElement {
     selected = null;
     archiveName = null;
     archiveSelected = null;
-    go(`/resources/files?path=${encodeURIComponent(dir)}`);
+    // Keep the view (and any other query params) so icon/list survives
+    // navigation; only path and file are rewritten.
+    const params = new URLSearchParams(window.location.search);
+    params.set("path", dir);
+    params.delete("file");
+    go(`/resources/files?${params.toString()}`);
     renderTree();
     renderList();
     renderCrumb();
@@ -245,7 +250,10 @@ export function renderFiles(): HTMLElement {
     dirty = false;
     archiveName = null;
     archiveSelected = null;
-    go(`/resources/files?path=${encodeURIComponent(cwd)}&file=${encodeURIComponent(uri)}`);
+    const params = new URLSearchParams(window.location.search);
+    params.set("path", cwd);
+    params.set("file", uri);
+    go(`/resources/files?${params.toString()}`);
     renderTree();
     renderList();
     void renderView();

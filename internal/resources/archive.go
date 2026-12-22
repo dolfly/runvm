@@ -54,8 +54,8 @@ func (s *Store) ArchiveList(name string) ([]ArchiveEntry, error) {
 	case formatTarGz:
 		return s.listTarGz(full)
 	case formatGz:
-		base := strings.TrimSuffix(path.Base(filepath.ToSlash(name)), ".gz")
-		if base == "" || base == "." || base == ".." {
+		base := gzBase(name)
+		if base == "" {
 			return nil, fmt.Errorf("cannot derive an output name from %q", name)
 		}
 		n, err := s.gzSize(full)
@@ -177,6 +177,21 @@ func archiveRel(name string) (string, error) {
 		return "", fmt.Errorf("%w: archive entry %q escapes its directory", ErrTraversal, name)
 	}
 	return clean, nil
+}
+
+// gzBase derives the single output name of a bare gz archive: the archive base
+// name with a case-insensitive .gz suffix removed. It returns "" when nothing
+// usable is left.
+func gzBase(name string) string {
+	base := path.Base(filepath.ToSlash(name))
+	if !strings.HasSuffix(strings.ToLower(base), ".gz") {
+		return base
+	}
+	base = base[:len(base)-3]
+	if base == "" || base == "." || base == ".." {
+		return ""
+	}
+	return base
 }
 
 func (s *Store) listZip(full string) ([]ArchiveEntry, error) {
@@ -365,13 +380,23 @@ func (s *Store) extractTarGz(full, dest string) (int, error) {
 }
 
 func (s *Store) extractGz(name, full, dest string) (int, error) {
-	base := strings.TrimSuffix(path.Base(filepath.ToSlash(name)), ".gz")
-	if base == "" || base == "." || base == ".." {
+	base := gzBase(name)
+	if base == "" {
 		return 0, fmt.Errorf("cannot derive an output name from %q", name)
 	}
 	rel, err := archiveRel(base)
 	if err != nil {
 		return 0, err
+	}
+	// Refuse to overwrite the archive itself: a gzip stream stored under a
+	// misleading name (foo.zip, foo.GZ) de-suffixes to a name that can collide
+	// with the source when extracting into its own directory.
+	cleanName, err := cleanRel(name)
+	if err != nil {
+		return 0, err
+	}
+	if filepath.Clean(filepath.Join(dest, rel)) == filepath.Clean(cleanName) {
+		return 0, fmt.Errorf("archive output %q would overwrite the archive itself", filepath.ToSlash(filepath.Join(dest, rel)))
 	}
 	f, err := os.Open(full)
 	if err != nil {

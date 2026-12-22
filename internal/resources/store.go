@@ -246,6 +246,20 @@ func (s *Store) Mkdir(name string) error {
 		}
 		return nil
 	}
+	// Resolve the parent directory's real path and confirm it stays inside the
+	// root, so a symlink planted in the middle of the path cannot steer Mkdir
+	// outside — the same discipline prepareWrite applies to uploads/writes.
+	dir := filepath.Dir(full)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	if !s.inside(realDir) {
+		return fmt.Errorf("%w: %q resolves outside the resources root", ErrTraversal, clean)
+	}
 	return os.MkdirAll(full, 0o700)
 }
 

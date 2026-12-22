@@ -160,6 +160,22 @@ test("file browser: new folder, search filter, and icon/list view toggle", async
   await expect(page.locator(".files-icons")).toHaveCount(0);
 });
 
+test("icon view survives navigation into a subdirectory (DO-718 regression)", async ({ page }) => {
+  await login(page);
+  await page.goto("/resources/files?view=icons");
+  await expect(page.locator(".files-icons")).toBeVisible();
+
+  // Enter a folder while in icon view: the view must be preserved.
+  await page.locator(".file-icon", { hasText: "docs" }).click();
+  await expect(page).toHaveURL(/view=icons/);
+  await expect(page.locator(".files-icons")).toBeVisible();
+
+  // Selecting a file also keeps the icon view.
+  await page.locator(".file-icon", { hasText: "e2e.json" }).click();
+  await expect(page).toHaveURL(/view=icons/);
+  await expect(page.locator(".files-icons")).toBeVisible();
+});
+
 test("file browser: archive preview lists, reads and extracts (gz)", async ({ page }) => {
   await login(page);
   // Seed a gzip archive through the upload API (gzip produced in-process).

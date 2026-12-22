@@ -46,7 +46,8 @@ layout: page
 - **格式判定按魔数，不按扩展名**：`PK\x03\x04`（及空/跨卷 `PK\x05\x06`、`PK\x07\x08`）→ zip；`0x1f 0x8b` → gzip。gzip 再用扩展名 `.tar.gz`/`.tgz` 区分 tar.gz 与裸 gz。
 - **三条 API**：`ArchiveList`（列条目）、`ArchiveRead`（读单条目，解压后内容）、`ArchiveExtract`（解压到当前目录，返回文件数）。
 - **防 zip-slip**：每个成员路径经 `archiveRel` 校验——归一化 `\`→`/`、拒绝 NUL、拒绝绝对路径与 `..`。tar 里的 symlink/hardlink/fifo/设备成员一律跳过（它们可能逃逸 root，且 upload/write 从不创建）。
-- **解压原子性**：`extractFile` 走 `Upload` 同款「临时文件 + rename」路径，失败或超限不留半截文件。
+- **防自覆盖**：裸 gz 的输出名按大小写不敏感去 `.gz` 后缀；若解压目标与源压缩包同名则拒绝（如 gzip 字节却命名 `.zip`/`.GZ` 的情况）。
+- **解压原子性**：`extractFile` 走 `Upload` 同款「临时文件 + rename」路径，失败或超限不留半截文件。注意解压整体**非事务**：混合压缩包（好成员 + 恶意成员）在恶意成员处中止时，此前已解压的文件会保留（语义为 best-effort，遇恶意成员即停）。
 - **防解压炸弹**：单条目读取与解压按 `Store.maxSize` 封顶，超限报 `ErrTooLarge`。
 
 控制台暴露 `GET /api/archive/list`、`GET /api/archive/read`、`POST /api/archive/extract`（均为 user store）。前端选中压缩包时视图区切两列：左列条目概要（名/大小/类型），右列选中条目内容；`user/` 内提供「解压到当前目录」按钮。
