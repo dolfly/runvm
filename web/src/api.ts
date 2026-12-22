@@ -78,6 +78,12 @@ export const api = {
   debug(raw: unknown): Promise<any> {
     return req("POST", "/api/debug", raw);
   },
+  flags(): Promise<{ flags: FlagEntry[] }> {
+    return req("GET", "/api/flags");
+  },
+  setFlag(name: string, value: unknown): Promise<{ ok: boolean; flag: FlagEntry }> {
+    return req("PUT", "/api/flags", { name, value });
+  },
 };
 
 // --- types (mirror the backend shapes) ---
@@ -149,6 +155,18 @@ export interface Reclaimed {
   backend: string;
   reason: string;
   at: string;
+}
+
+// FlagEntry is one runvm://system/flags entry (DO-719): a runtime configuration
+// value with the type, mutability boundary and persistence annotation.
+export interface FlagEntry {
+  name: string;
+  value: unknown;
+  type: string;
+  mutability: "runtime" | "restart" | "locked";
+  persistent: boolean;
+  description?: string;
+  startup?: unknown;
 }
 
 export interface ToolInfo {
