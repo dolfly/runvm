@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/dolfly/runvm/internal/h5"
+	"github.com/dolfly/runvm/internal/reaper"
 )
 
 // selftest is the platform check CI can run anywhere: open a page that paints
@@ -19,6 +20,7 @@ import (
 // Exit codes: 0 pass, 1 fail, 2 unsupported on this platform (so a platform job
 // can skip rather than fail on a capability we have not built yet).
 func selftest() {
+	reaper.Start()
 	dir, err := os.MkdirTemp("", "runvm-selftest-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "selftest: temp dir: %v\n", err)
