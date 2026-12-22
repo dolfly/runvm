@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+
+	"github.com/dolfly/runvm/internal/namespace"
 )
 
 // Resources and prompts: the read-only half of the surface. A resource is
@@ -30,6 +32,10 @@ type resourceEntry struct {
 	Description string `json:"description,omitempty"`
 	MimeType    string `json:"mimeType,omitempty"`
 	Size        int64  `json:"size,omitempty"`
+	// Namespace is the runvm:// grouping key this resource belongs to (see
+	// internal/namespace.Key): the canonical top-level head — user, resources,
+	// agent or system. It lets clients group the catalog by namespace.
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // PromptArgument is one named parameter of a prompt.
@@ -85,9 +91,19 @@ func (s *Server) allResources() []Resource {
 func (s *Server) listResources() any {
 	entries := make([]resourceEntry, 0)
 	for _, r := range s.allResources() {
-		entries = append(entries, resourceEntry{URI: r.URI, Name: r.Name, Description: r.Description, MimeType: r.MimeType, Size: r.Size})
+		entries = append(entries, resourceEntry{URI: r.URI, Name: r.Name, Description: r.Description, MimeType: r.MimeType, Size: r.Size, Namespace: namespaceKey(r.URI)})
 	}
-	return map[string]any{"resources": entries}
+	return map[string]any{"resources": entries, "namespaces": namespace.Overview()}
+}
+
+// namespaceKey returns the grouping key for a resource URI: the canonical
+// top-level head (user/resources/agent/system), or "" for non-runvm:// URIs.
+func namespaceKey(uri string) string {
+	p, _, ok := namespace.Resolve(uri)
+	if !ok {
+		return ""
+	}
+	return namespace.Key(p)
 }
 
 func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any, *RPCError) {
@@ -97,6 +113,10 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 	if err := json.Unmarshal(params, &p); err != nil {
 		return nil, rpcErrorf(CodeInvalidParams, "resources/read: %v", err)
 	}
+	// Legacy URIs (status/tools/files/screenshot/pdf) are aliases onto the
+	// canonical four-category layout; rewrite them before matching so a client
+	// that only knows the short forms keeps reading the same resource.
+	p.URI = canonicalReadURI(p.URI)
 	for _, r := range s.allResources() {
 		if r.URI != p.URI {
 			continue
@@ -131,6 +151,18 @@ func (s *Server) readResource(ctx context.Context, params json.RawMessage) (any,
 	return nil, rpcErrorf(CodeInvalidParams, "resources/read: unknown uri %q", p.URI)
 }
 
+// canonicalReadURI normalises a runvm:// URI before resources/read matches it:
+// the legacy status/tools/files/screenshot/pdf forms resolve onto their
+// canonical user/resources/agent/system URIs. Non-runvm:// URIs pass through
+// unchanged.
+func canonicalReadURI(uri string) string {
+	p, _, ok := namespace.Resolve(uri)
+	if !ok {
+		return uri
+	}
+	return p.URI()
+}
+
 func (s *Server) promptByName(name string) (Prompt, bool) {
 	s.promptMu.Lock()
 	defer s.promptMu.Unlock()
@@ -140,6 +172,13 @@ func (s *Server) promptByName(name string) (Prompt, bool) {
 		}
 	}
 	return Prompt{}, false
+}
+
+// Prompts returns the registered prompts in registration order.
+func (s *Server) Prompts() []Prompt {
+	s.promptMu.Lock()
+	defer s.promptMu.Unlock()
+	return append([]Prompt(nil), s.prompts...)
 }
 
 func (s *Server) listPrompts() any {

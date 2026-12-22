@@ -39,7 +39,7 @@ export function renderSearch(): HTMLElement {
       shots = resources
         .filter((r) => r.uri.startsWith("runvm://screenshot/"))
         .map((r) => ({ uri: r.uri, session: r.uri.slice("runvm://screenshot/".length), target: r.description || "" }));
-      files = resources.filter((r) => r.uri.startsWith("runvm://files/"));
+      files = resources.filter((r) => r.uri.startsWith("runvm://user/"));
       draw();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -128,7 +128,7 @@ export function renderSearch(): HTMLElement {
 
   function fileRow(f: ResourceEntry): HTMLElement {
     const row = el("div", { class: "search-row" });
-    row.addEventListener("click", () => go(`/resources/files?file=${encodeURIComponent(f.name || "")}`));
+    row.addEventListener("click", () => go(`/resources/files?file=${encodeURIComponent(f.uri || "")}`));
     row.appendChild(el("div", { class: "search-row-main" },
       el("div", { class: "search-row-name mono" }, f.uri),
       el("div", { class: "search-row-desc mono" }, `${fmtBytes(f.size || 0)} · ${ext(f.name || "") || "file"}`),

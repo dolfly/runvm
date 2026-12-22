@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -94,13 +95,13 @@ func serve() {
 
 	server, set := tools.New(version, limitsFromEnv())
 	attachPolicy(server, set, stdioAgentID())
-	res, err := resourcesFromEnv()
+	res, max, err := resourcesFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "runvm:", err)
 		os.Exit(1)
 	}
 	set.Resources = res
-	openPersistence(set)
+	openPersistence(set, max)
 	set.StartReaper(ctx)
 	// Sessions hold emulators and child processes; a clean shutdown must not
 	// leave either behind. It keeps the ledger, so the next process can report
@@ -144,13 +145,13 @@ func serveHTTP(args []string) {
 
 	server, set := tools.New(version, limitsFromEnv())
 	attachPolicy(server, set, httpAgentID(*token))
-	res, err := resourcesFromEnv()
+	res, max, err := resourcesFromEnv()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "runvm:", err)
 		os.Exit(2)
 	}
 	set.Resources = res
-	openPersistence(set)
+	openPersistence(set, max)
 	set.StartReaper(ctx)
 	defer set.Shutdown()
 
@@ -215,13 +216,15 @@ func limitsFromEnv() tools.Limits {
 	}
 }
 
-// resourcesFromEnv builds the writable resource store behind runvm://files/.
-func resourcesFromEnv() (*resources.Store, error) {
+// resourcesFromEnv builds the writable resource store behind runvm://files/
+// and returns the configured per-file cap so the artifact store can share it.
+func resourcesFromEnv() (*resources.Store, int64, error) {
 	max, err := resources.ParseSize(envOr("RUNVM_RESOURCES_MAX_SIZE", "64MiB"))
 	if err != nil {
-		return nil, fmt.Errorf("bad RUNVM_RESOURCES_MAX_SIZE: %w", err)
+		return nil, 0, fmt.Errorf("bad RUNVM_RESOURCES_MAX_SIZE: %w", err)
 	}
-	return resources.New(envOr("RUNVM_RESOURCES_DIR", resources.DefaultDir), max)
+	st, err := resources.New(envOr("RUNVM_RESOURCES_DIR", resources.DefaultDir), max)
+	return st, max, err
 }
 
 func envInt(key string, def int) int {
@@ -322,10 +325,11 @@ func httpAgentID(token string) string {
 }
 
 // openPersistence attaches the on-disk state (session ledger + browser
-// profiles) to the set. A failure is not fatal — the server still serves, and
-// runvm_status reports why persistence is off — because a read-only data
-// directory must not stop the MCP endpoint from working.
-func openPersistence(set *tools.Set) {
+// profiles) to the set, and the business-output artifact store that lives
+// under <data_dir>/artifacts. A failure is not fatal — the server still
+// serves, and runvm_status reports why persistence is off — because a
+// read-only data directory must not stop the MCP endpoint from working.
+func openPersistence(set *tools.Set, maxSize int64) {
 	store, err := persist.FromEnv()
 	set.Persist, set.PersistErr = store, err
 	if err != nil {
@@ -336,6 +340,14 @@ func openPersistence(set *tools.Set) {
 	// restart cannot collide with one the ledger still names. Nothing is
 	// reopened: runvm_status shows what could come back.
 	set.Restore()
+	// Business outputs (screenshots/PDFs) land under <data_dir>/artifacts and
+	// are exposed as runvm://files/artifact/. A landing failure is best-effort.
+	artifacts, aerr := resources.New(filepath.Join(store.Dir(), "artifacts"), maxSize)
+	if aerr != nil {
+		fmt.Fprintln(os.Stderr, "runvm: artifacts disabled:", aerr)
+		return
+	}
+	set.Artifacts = artifacts
 }
 
 func usage() {

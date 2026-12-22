@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/dolfly/runvm/internal/mcp"
+	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/resources"
 )
 
@@ -334,16 +335,16 @@ func (h *Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the
-// writable runvm://files/ entries and attaching the structured sha256 and
+// writable runvm://user/ entries and attaching the structured sha256 and
 // modification time the file-info view and status bar need. The MCP catalog
 // only carries uri/name/description/mimeType/size, so those two fields come
 // straight from the store's own listing.
 //
-// For runvm://files/* entries the `name` field is rewritten to the relative
-// path under the resources root. The MCP catalog's name is a display label
-// ("Resource <path>"), and the console's file browser treats `name` as the
-// path — a display label there would make tree/save/select all target the
-// wrong location (DO-143 QA regression).
+// The list is the namespace-consolidated catalog: user/ is writable, resources/
+// (business output) is browsable but read-only, agent/ and system/ are
+// read-only. For user/ entries the `name` field is rewritten to the path under
+// the resources root (the console file browser treats `name` as the path); for
+// resources/ entries it is the path under the artifact root.
 func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 	result, rerr := h.dispatch(r.Context(), "resources/list", nil)
 	if rerr != nil {
@@ -370,19 +371,65 @@ func (h *Handler) handleResourcesList(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		uri, _ := entry["uri"].(string)
-		writable := strings.HasPrefix(uri, "runvm://files/")
-		entry["writable"] = writable
-		if writable {
-			name := strings.TrimPrefix(uri, "runvm://files/")
-			entry["name"] = name
-			if m, ok := fileMeta[name]; ok {
-				entry["sha256"] = m.Sha256
-				entry["mod_time"] = m.ModTime.UTC().Format(time.RFC3339)
+		entry["writable"] = false
+		if parts, kind, ok := namespace.Resolve(uri); ok {
+			switch kind {
+			case namespace.KindUser:
+				entry["writable"] = true
+				entry["name"] = parts.Rest
+				if m, ok := fileMeta[parts.Rest]; ok {
+					entry["sha256"] = m.Sha256
+					entry["mod_time"] = m.ModTime.UTC().Format(time.RFC3339)
+				}
+			case namespace.KindResource:
+				entry["name"] = parts.Rest
 			}
 		}
 		out = append(out, entry)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"resources": out})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resources":  out,
+		"namespaces": namespaceGroups(out),
+	})
+}
+
+// namespaceGroups builds the four-category tree the console sidebar renders:
+// user/ and resources/ are file trees, agent/ and system/ are read-only groups
+// whose children are the fixed resource URIs. Descriptions are pulled from the
+// live catalog, so a child is described even before it has data.
+func namespaceGroups(resources []map[string]any) []map[string]any {
+	descByURI := map[string]string{}
+	for _, e := range resources {
+		uri, _ := e["uri"].(string)
+		if d, _ := e["description"].(string); d != "" && descByURI[uri] == "" {
+			descByURI[uri] = d
+		}
+	}
+	out := make([]map[string]any, 0, len(namespace.Heads()))
+	for _, g := range namespace.Overview() {
+		entry := map[string]any{
+			"name":     g.Name,
+			"kind":     g.Kind,
+			"writable": g.Writable,
+		}
+		if g.Kind == "readonly" {
+			children := make([]map[string]any, 0, len(g.Children))
+			for _, c := range g.Children {
+				uri := namespace.CanonicalURI(g.Name, c)
+				children = append(children, map[string]any{
+					"uri":         uri,
+					"name":        c,
+					"description": descByURI[uri],
+					"mimeType":    "application/json",
+					"writable":    false,
+					"namespace":   g.Name,
+				})
+			}
+			entry["children"] = children
+		}
+		out = append(out, entry)
+	}
+	return out
 }
 
 // handleResourceRead fetches one resource's contents by URI, reusing the MCP

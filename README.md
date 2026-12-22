@@ -186,10 +186,19 @@ Linux 依赖:`apt install libwebkit2gtk-4.1-0 xvfb libgl1-mesa-dri`;Unicorn 在 
 
 | URI | 内容 |
 |---|---|
-| `runvm://status` | 后端、限制、活跃会话(JSON) |
-| `runvm://tools` | 全部工具与 input schema(JSON) |
-| `runvm://files/<路径>` | 可写资源(文本走 text,二进制走 blob),上传/写入后才出现 |
-| `runvm://screenshot/<session>` | 该会话最近一次截图(PNG blob),截过之后才出现 |
+| `runvm://user/<路径>` | 可写资源(文本走 text,二进制走 blob),上传/写入后才出现;旧 `files/<路径>` 等价于它 |
+| `runvm://resources/screenshot/<session>` | 该会话最近一次截图(PNG blob),截过之后才出现 |
+| `runvm://resources/pdf/<session>` | 该会话最近一次 PDF 导出,导出过之后才出现 |
+| `runvm://agent/tools` | 全部工具与 input schema(JSON) |
+| `runvm://agent/prompts` | 提示词模板(JSON) |
+| `runvm://system/status` | 后端、限制、活跃会话(JSON) |
+| `runvm://system/monitor` | 监控指标:活跃/累计会话、累计调用、回收数(JSON) |
+| `runvm://system/sessions` | 会话列表 + 明细 + reclaimed(JSON) |
+| `runvm://system/profiles` | 浏览器 profile 元数据(仅元数据,不含 cookie/localStorage) |
+| `runvm://system/flags` | 运行配置(JSON) |
+| `runvm://system/gpu` | 后端能力/资产状态(android/ios/h5,只读) |
+
+> 四类命名空间规约与落盘/兼容方案见 `docs/resource-namespace.md`;旧 URI(status/tools/files/screenshot/pdf)保留为别名。
 
 **提示词**(带参数的模板,客户端 `prompts/get` 取):`smoke-test-page`(url / expectation)——加载、断言、截图、收 console、关闭;`inspect-native-lib`(so / symbol)——加载 .so、列导出、调一个函数。
 

@@ -24,6 +24,7 @@ import (
 	"github.com/dolfly/runvm/internal/h5"
 	"github.com/dolfly/runvm/internal/ios"
 	"github.com/dolfly/runvm/internal/mcp"
+	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/persist"
 	"github.com/dolfly/runvm/internal/policy"
 	"github.com/dolfly/runvm/internal/resources"
@@ -54,6 +55,13 @@ type Set struct {
 	// upload/write tools answer with a clear error instead of pretending to
 	// succeed.
 	Resources *resources.Store
+
+	// Artifacts is the business-output store behind runvm://files/artifact/:
+	// screenshots and PDFs the server lands under <data_dir>/artifacts. It may
+	// be nil (no data directory), in which case the functional entries
+	// (runvm://screenshot/<session>, runvm://pdf/<session>) still read the
+	// latest output from memory.
+	Artifacts *resources.Store
 
 	// Persist is the state that outlives the process: the session ledger and the
 	// browser profiles. Nil means persistence is unavailable (no data directory),
@@ -557,8 +565,10 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 // prompts. Both are optional in MCP, so they are registered after the tools
 // and advertised only because they exist.
 func (s *Set) registerCatalog(srv *mcp.Server) {
+	s.registerNamespaceResources(srv)
+
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://tools",
+		URI:         "runvm://agent/tools",
 		Name:        "Tool catalog",
 		Description: "Every tool this server exposes, with its input schema, as JSON.",
 		MimeType:    "application/json",
@@ -574,7 +584,7 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 	})
 
 	srv.AddResource(mcp.Resource{
-		URI:         "runvm://status",
+		URI:         "runvm://system/status",
 		Name:        "Server status",
 		Description: "Backends, limits and live sessions.",
 		MimeType:    "application/json",
@@ -585,7 +595,9 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 
 	// Writable resources appear only when the store is configured and a file
 	// has been uploaded or written. Each entry reads from disk on demand, so
-	// resources/read always reflects the latest overwrite.
+	// resources/read always reflects the latest overwrite. The URI is the
+	// canonical runvm://user/<path>; the legacy runvm://files/<path> form
+	// still resolves to the same file in resources/read.
 	srv.AddResourceLister(func() []mcp.Resource {
 		if s.Resources == nil {
 			return nil
@@ -598,13 +610,48 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 		for _, m := range metas {
 			name := m.Name
 			out = append(out, mcp.Resource{
-				URI:         "runvm://files/" + name,
+				URI:         namespace.CanonicalURI(namespace.HeadUser, name),
 				Name:        "Resource " + name,
 				Description: fmt.Sprintf("%d bytes, modified %s", m.Size, m.ModTime.Format(time.RFC3339)),
 				MimeType:    m.MimeType,
 				Size:        m.Size,
 				Read: func(context.Context) (any, error) {
 					data, err := s.Resources.Read(name)
+					if err != nil {
+						return nil, err
+					}
+					if resources.IsText(data) {
+						return string(data), nil
+					}
+					return data, nil
+				},
+			})
+		}
+		return out
+	})
+
+	// Business outputs (screenshots and PDFs the server has landed) appear
+	// under runvm://resources/, browsable but read-only to the console and the
+	// client.
+	srv.AddResourceLister(func() []mcp.Resource {
+		if s.Artifacts == nil {
+			return nil
+		}
+		metas, err := s.Artifacts.List()
+		if err != nil {
+			return nil
+		}
+		out := make([]mcp.Resource, 0, len(metas))
+		for _, m := range metas {
+			name := m.Name
+			out = append(out, mcp.Resource{
+				URI:         namespace.CanonicalURI(namespace.HeadResources, name),
+				Name:        "Artifact " + name,
+				Description: fmt.Sprintf("%d bytes, modified %s", m.Size, m.ModTime.Format(time.RFC3339)),
+				MimeType:    m.MimeType,
+				Size:        m.Size,
+				Read: func(context.Context) (any, error) {
+					data, err := s.Artifacts.Read(name)
 					if err != nil {
 						return nil, err
 					}
@@ -631,7 +678,7 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 			}
 			sessionID := id
 			out = append(out, mcp.Resource{
-				URI:         "runvm://screenshot/" + sessionID,
+				URI:         namespace.CanonicalURI(namespace.HeadResources, namespace.SourceScreenshot+"/"+sessionID),
 				Name:        "Screenshot " + sessionID,
 				Description: "Most recent capture of " + sess.Target(),
 				MimeType:    "image/png",
@@ -663,7 +710,7 @@ func (s *Set) registerCatalog(srv *mcp.Server) {
 			}
 			sessionID := id
 			out = append(out, mcp.Resource{
-				URI:         "runvm://pdf/" + sessionID,
+				URI:         namespace.CanonicalURI(namespace.HeadResources, namespace.SourcePDF+"/"+sessionID),
 				Name:        "PDF export " + sessionID,
 				Description: "Most recent PDF export of " + sess.Target(),
 				MimeType:    "application/pdf",
@@ -1969,6 +2016,7 @@ func (s *Set) h5PDF(_ context.Context, raw json.RawMessage) (any, error) {
 	if err := os.WriteFile(path, doc, 0o644); err != nil {
 		return nil, fmt.Errorf("h5_pdf: write %q: %w", path, err)
 	}
+	s.landArtifact(namespace.SourcePDF, a.Session, "pdf", doc)
 	note := "raster PDF: the page was captured and embedded, not printed (no print API on this platform yet)"
 	if vector {
 		note = "vector PDF: printed by the WebView; text is selectable and the whole page is included"
@@ -2020,6 +2068,7 @@ func (s *Set) h5Screenshot(ctx context.Context, raw json.RawMessage) (any, error
 		return nil, err
 	}
 	sess.SetLastScreenshot(png)
+	s.landArtifact(namespace.SourceScreenshot, a.Session, "png", png)
 	caption := fmt.Sprintf("%s — %d bytes PNG", sess.Target(), len(png))
 	if a.Path != "" {
 		if err := os.WriteFile(a.Path, png, 0o644); err != nil {

@@ -54,7 +54,7 @@ export const api = {
   status(): Promise<Status> {
     return req("GET", "/api/status");
   },
-  resources(): Promise<{ resources: ResourceEntry[] }> {
+  resources(): Promise<{ resources: ResourceEntry[]; namespaces?: NamespaceEntry[] }> {
     return req("GET", "/api/resources");
   },
   read(uri: string): Promise<{ uri: string; mimeType: string; text?: string; blob?: string }> {
@@ -89,8 +89,28 @@ export interface ResourceEntry {
   mimeType?: string;
   size?: number;
   writable?: boolean;
+  namespace?: string;
   sha256?: string;
   mod_time?: string;
+}
+
+// NamespaceEntry is one top-level group in the resource browser tree: a file
+// group (user, resources) or a read-only group (agent, system) with children.
+export interface NamespaceEntry {
+  name: string;
+  kind: "files" | "readonly";
+  writable: boolean;
+  children?: NamespaceChild[];
+}
+
+// NamespaceChild is one read-only node under agent/ or system/.
+export interface NamespaceChild {
+  uri: string;
+  name: string;
+  description?: string;
+  mimeType?: string;
+  writable: boolean;
+  namespace?: string;
 }
 
 export interface Status {

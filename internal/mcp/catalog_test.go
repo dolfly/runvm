@@ -44,6 +44,10 @@ func TestResourcesListAndRead(t *testing.T) {
 	if len(list) != 3 {
 		t.Fatalf("resources = %d, want 3 (2 fixed + 1 live)", len(list))
 	}
+	// The grouped overview is advertised alongside the flat list.
+	if _, ok := res["namespaces"].([]any); !ok {
+		t.Fatalf("resources/list has no namespaces grouping: %v", res)
+	}
 
 	got = serve(t, srv, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"runvm://doc"}}`)
 	result, _ := got[0]["result"].(map[string]any)
@@ -62,6 +66,43 @@ func TestResourcesListAndRead(t *testing.T) {
 	got = serve(t, srv, `{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"runvm://nope"}}`)
 	if e, ok := got[0]["error"].(map[string]any); !ok || !strings.Contains(e["message"].(string), "unknown uri") {
 		t.Errorf("unknown uri should be a protocol error: %v", got[0])
+	}
+}
+
+func TestLegacyAliasesResolve(t *testing.T) {
+	srv := NewServer("test", "0")
+	srv.AddResource(Resource{
+		URI: "runvm://user/docs/a.txt", Name: "a.txt", MimeType: "text/plain",
+		Read: func(context.Context) (any, error) { return "canonical", nil },
+	})
+
+	// The legacy files/<path> form must read the same file as user/<path>.
+	got := serve(t, srv, `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"runvm://files/docs/a.txt"}}`)
+	result, _ := got[0]["result"].(map[string]any)
+	if result == nil {
+		t.Fatalf("legacy files/<path> read failed: %v", got[0])
+	}
+	contents := result["contents"].([]any)[0].(map[string]any)
+	if contents["text"] != "canonical" {
+		t.Errorf("legacy alias read = %v, want canonical", contents["text"])
+	}
+
+	// The canonical form still works.
+	got = serve(t, srv, `{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"runvm://user/docs/a.txt"}}`)
+	if _, ok := got[0]["result"].(map[string]any); !ok {
+		t.Errorf("canonical user/ read failed: %v", got[0])
+	}
+
+	// The other legacy heads resolve too.
+	for uri, want := range map[string]string{
+		"runvm://status":     "runvm://system/status",
+		"runvm://tools":      "runvm://agent/tools",
+		"runvm://screenshot": "runvm://resources/screenshot",
+		"runvm://pdf/h5-1":   "runvm://resources/pdf/h5-1",
+	} {
+		if got := canonicalReadURI(uri); got != want {
+			t.Errorf("canonicalReadURI(%q) = %q, want %q", uri, got, want)
+		}
 	}
 }
 
