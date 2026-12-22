@@ -33,6 +33,8 @@ func newConsole(t *testing.T, user, pass string, maxSize int64) (*httptest.Serve
 		Server:   srv,
 		Store:    store,
 		Status:   func() (map[string]any, error) { return set.Status() },
+		Flags:    func() (map[string]any, error) { return set.Flags() },
+		SetFlag:  set.UpdateFlag,
 		Username: user,
 		Password: pass,
 	})
@@ -483,6 +485,62 @@ func TestResourceNamespacesGrouped(t *testing.T) {
 		}
 		if _, isErr := read["error"]; isErr {
 			t.Errorf("read %s errored: %v", uri, read)
+		}
+	}
+}
+
+func TestFlagsEndpoint(t *testing.T) {
+	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+
+	// Unauthenticated access is refused like every other /api/* route.
+	resp, _ := doReq(t, http.MethodGet, ts.URL+"/api/flags", "", nil, "")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated /api/flags = %d, want 401", resp.StatusCode)
+	}
+
+	cookie := login(t, ts.URL, "admin", "p")
+
+	_, list := doReq(t, http.MethodGet, ts.URL+"/api/flags", cookie, nil, "")
+	flags, ok := list["flags"].([]any)
+	if !ok || len(flags) == 0 {
+		t.Fatalf("flags = %T %v", list["flags"], list["flags"])
+	}
+	byName := map[string]map[string]any{}
+	for _, item := range flags {
+		f := item.(map[string]any)
+		byName[f["name"].(string)] = f
+	}
+	if byName["limits.max_sessions"]["mutability"] != "runtime" {
+		t.Errorf("max_sessions mutability = %v", byName["limits.max_sessions"]["mutability"])
+	}
+	if byName["policy.default"]["mutability"] != "locked" {
+		t.Errorf("policy.default mutability = %v", byName["policy.default"]["mutability"])
+	}
+
+	// A runtime flag changes immediately and shows up in /api/status.
+	body, _ := json.Marshal(map[string]any{"name": "limits.max_sessions", "value": 2})
+	resp, updated := doReq(t, http.MethodPut, ts.URL+"/api/flags", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT /api/flags = %d: %v", resp.StatusCode, updated)
+	}
+	if updated["ok"] != true {
+		t.Errorf("updated = %v", updated)
+	}
+	_, status := doReq(t, http.MethodGet, ts.URL+"/api/status", cookie, nil, "")
+	limits := status["limits"].(map[string]any)
+	if limits["max_sessions"] != float64(2) {
+		t.Errorf("status limits.max_sessions = %v, want 2", limits["max_sessions"])
+	}
+
+	// A locked security gate is refused, and an invalid value too.
+	for _, tc := range []map[string]any{
+		{"name": "policy.default", "value": "allow"},
+		{"name": "limits.max_sessions", "value": -1},
+	} {
+		body, _ = json.Marshal(tc)
+		resp, _ = doReq(t, http.MethodPut, ts.URL+"/api/flags", cookie, bytes.NewReader(body), "application/json")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("PUT %v = %d, want 400", tc, resp.StatusCode)
 		}
 	}
 }

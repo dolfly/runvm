@@ -147,6 +147,16 @@ jobs:
           done
           BASE_URL=http://127.0.0.1:18767 npx playwright test
 
+      - name: flags black-box QA (DO-719, test-side)
+        # Independent rd_test gate for runvm://system/flags: boots its own
+        # `runvm http` on a private port and verifies the flag catalog, the
+        # runtime/restart/locked write boundary, secret masking, immediate
+        # effect in /api/status and the MCP resource, and reset — all at
+        # protocol level. Complements the unit tests, which cannot cover the
+        # HTTP auth boundary or a real process's env wiring.
+        timeout-minutes: 5
+        run: RUNVM_BIN=./bin/runvm python3 scripts/e2e_flags_qa.py
+
   e2e:
     # The unit tests never boot an emulator or a browser, so this job is the
     # only thing standing between us and "works on my machine": real WebKit, a

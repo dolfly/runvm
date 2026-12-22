@@ -51,10 +51,85 @@ export function renderDebug(): HTMLElement {
 
   const body = el("div", { class: "debug-body" });
 
-  // left column
+  // Column 1: tool list (search + callable/read-only groups), with the
+  // method/resource/prompt/history surface folded into a "more" panel.
   const left = el("div", { class: "debug-left" });
+
+  const search = el("div", { class: "dbg-search" });
+  const searchBox = el("div", { class: "search" });
+  const searchInput = el("input", { class: "input", type: "text" });
+  searchInput.placeholder = t("field.search_tools");
+  searchBox.appendChild(el("span", { class: "ic" }, "⌕"));
+  searchBox.appendChild(searchInput);
+  search.appendChild(searchBox);
+  left.appendChild(search);
+
+  const toolList = el("div", { class: "dbg-tool-list" });
+  left.appendChild(toolList);
+
+  const more = el("div", { class: "dbg-more" });
+  const moreToggle = el("button", { class: "dbg-more-toggle", "aria-expanded": "false" },
+    el("span", { class: "dbg-more-arrow" }, "▸"),
+    el("span", {}, t("debug.more")),
+    el("span", { class: "dbg-more-items" }, t("debug.more_items")));
+  const moreBody = el("div", { class: "dbg-more-body" });
+  moreBody.style.display = "none";
+  moreToggle.addEventListener("click", () => {
+    const open = moreBody.style.display !== "none";
+    moreBody.style.display = open ? "none" : "";
+    moreToggle.setAttribute("aria-expanded", String(!open));
+    (moreToggle.querySelector(".dbg-more-arrow") as HTMLElement).textContent = open ? "▸" : "▾";
+  });
+  more.appendChild(moreToggle);
+  more.appendChild(moreBody);
+  left.appendChild(more);
+
+  // Column 2: tool description + input schema parameter table.
   const mid = el("div", { class: "debug-mid" });
+
+  // Column 3: top debug window (params + send), bottom result (result/raw/lint).
   const right = el("div", { class: "debug-right" });
+
+  const win = el("div", { class: "dbg-win" });
+  const midTabs = el("div", { class: "tabs" });
+  const formTab = el("button", { class: "active" }, t("debug.form"));
+  const jsonTab = el("button", {}, t("debug.json"));
+  midTabs.appendChild(formTab);
+  midTabs.appendChild(jsonTab);
+  const formWrap = el("div", { class: "dbg-params-form" });
+  const jsonArea = el("textarea", { class: "textarea mono", spellcheck: "false" });
+  const sendBtn = el("button", { class: "btn primary" }, t("action.send"));
+  const elapsed = el("span", { class: "mute mono" }, "");
+  const notCallableWarn = el("div", { class: "dbg-warn" });
+  const sendBar = el("div", { class: "dbg-sendbar" });
+  sendBar.appendChild(sendBtn);
+  sendBar.appendChild(elapsed);
+  sendBar.appendChild(el("span", { class: "spacer" }));
+  sendBar.appendChild(notCallableWarn);
+  sendBar.appendChild(el("button", {
+    class: "btn ghost sm",
+    onclick: () => { toolArgs = {}; paramsJSON = ""; renderWin(); },
+  }, t("action.reset")));
+  win.appendChild(el("div", { class: "dbg-mid-title mono" }, t("meta.params")));
+  win.appendChild(midTabs);
+  win.appendChild(formWrap);
+  win.appendChild(jsonArea);
+  win.appendChild(sendBar);
+  right.appendChild(win);
+
+  const result = el("div", { class: "dbg-result" });
+  const rightTabs = el("div", { class: "tabs" });
+  const resultTab = el("button", { class: "active" }, t("meta.result"));
+  const rawTab = el("button", {}, t("meta.raw"));
+  const lintTab = el("button", {}, `${t("debug.schema_check")} (0)`);
+  rightTabs.appendChild(resultTab);
+  rightTabs.appendChild(rawTab);
+  rightTabs.appendChild(lintTab);
+  const rightBody = el("div", { class: "dbg-right-body" });
+  result.appendChild(rightTabs);
+  result.appendChild(rightBody);
+  right.appendChild(result);
+
   body.appendChild(left);
   body.appendChild(mid);
   body.appendChild(right);
@@ -68,6 +143,11 @@ export function renderDebug(): HTMLElement {
   let tool: string | null = null;
   let history: HistoryEntry[] = [];
   let lastResp: { request: unknown; response: unknown } | null = null;
+  let paramsJSON = "";
+  let formMode = true;
+  let rightTab: "result" | "raw" | "lint" = "result";
+  let query = "";
+  let toolArgs: Record<string, unknown> = {};
 
   async function load() {
     try {
@@ -77,13 +157,24 @@ export function renderDebug(): HTMLElement {
       prompts = (catalog.prompts || []) as { name: string; description: string }[];
       lint = lintData as typeof lint;
       applyConnInfo((catalog.initialize || {}) as ConnectionInfo);
-      if (!tool && tools.some((x) => x.callable)) tool = tools.find((x) => x.callable)!.name;
-      renderLeft();
-      renderParams();
+      if (!tool) {
+        const qsTool = new URLSearchParams(window.location.search).get("tool");
+        const target = qsTool ? tools.find((x) => x.name === qsTool && x.callable) : undefined;
+        const firstCallable = tools.find((x) => x.callable);
+        const picked = target || firstCallable;
+        if (picked) {
+          tool = picked.name;
+          method = "tools/call";
+        }
+      }
+      renderToolList();
+      renderMore();
+      renderDesc();
+      renderWin();
       renderRight();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      right.replaceChildren(errorState(t("error.load_failed"), msg, () => void load()));
+      rightBody.replaceChildren(errorState(t("error.load_failed"), msg, () => void load()));
     }
   }
 
@@ -104,70 +195,82 @@ export function renderDebug(): HTMLElement {
     }
   }
 
-  function renderLeft() {
-    clear(left);
-    left.appendChild(groupTitle(t("debug.methods")));
+  // --- column 1 ---
+
+  function renderToolList() {
+    clear(toolList);
+    const q = query.trim().toLowerCase();
+    const hits = tools.filter((tt) => tt.name.toLowerCase().includes(q) || tt.description.toLowerCase().includes(q));
+    const callable = hits.filter((x) => x.callable);
+    const notCallable = hits.filter((x) => !x.callable);
+    if (!hits.length) {
+      toolList.appendChild(emptyState("▦", t("empty.search.title"), t("empty.search.desc")));
+      return;
+    }
+    if (callable.length) {
+      toolList.appendChild(groupTitle(`${t("debug.callable")} (${callable.length})`));
+      for (const tt of callable) {
+        const row = el("div", { class: "dbg-row" + (method === "tools/call" && tool === tt.name ? " selected" : "") },
+          el("span", { class: "mono" }, tt.name));
+        row.addEventListener("click", () => selectTool(tt.name));
+        toolList.appendChild(row);
+      }
+    }
+    if (notCallable.length) {
+      toolList.appendChild(groupTitle(`${t("debug.readonly_group")} (${notCallable.length})`));
+      for (const tt of notCallable) {
+        const row = el("div", { class: "dbg-row disabled", title: t("debug.not_callable_hint") },
+          el("span", { class: "mono" }, tt.name),
+          pill("outline", t("debug.readonly_page")));
+        toolList.appendChild(row);
+      }
+    }
+  }
+
+  function renderMore() {
+    clear(moreBody);
+    moreBody.appendChild(groupTitle(t("debug.methods")));
     for (const m of METHODS) {
       const row = el("div", { class: "dbg-row" + (method === m ? " selected" : "") }, el("span", { class: "mono" }, m));
       row.addEventListener("click", () => {
         method = m;
-        if (m === "resources/read" && resources.length) paramsJSON = JSON.stringify({ uri: resources[0] }, null, 2);
+        if (m === "resources/read" && resources.length) paramsJSON = JSON.stringify({ uri: resources[0].uri }, null, 2);
         if (m === "prompts/get" && prompts.length) paramsJSON = JSON.stringify({ name: prompts[0].name }, null, 2);
-        renderLeft();
-        renderParams();
+        renderMore();
+        renderWin();
       });
-      left.appendChild(row);
+      moreBody.appendChild(row);
     }
 
-    const callable = tools.filter((x) => x.callable);
-    left.appendChild(groupTitle(t("debug.tools_readonly")));
-    for (const tt of callable) {
-      const row = el("div", { class: "dbg-row" + (method === "tools/call" && tool === tt.name ? " selected" : "") },
-        el("span", { class: "mono" }, tt.name));
-      row.addEventListener("click", () => {
-        method = "tools/call";
-        tool = tt.name;
-        paramsJSON = "";
-        renderLeft();
-        renderParams();
-      });
-      left.appendChild(row);
-    }
-
-    const notCallable = tools.filter((x) => !x.callable);
-    left.appendChild(groupTitle(`${t("debug.tools_not_callable")} (${notCallable.length})`));
-    for (const tt of notCallable) {
-      const row = el("div", { class: "dbg-row disabled", title: t("debug.not_callable_hint") },
-        el("span", { class: "mono" }, tt.name),
-        pill("outline", t("debug.readonly_page")));
-      left.appendChild(row);
-    }
-
-    left.appendChild(groupTitle(t("debug.resources")));
+    moreBody.appendChild(groupTitle(t("debug.resources")));
     for (const r of resources) {
       const row = el("div", { class: "dbg-row res" }, resRow(r.name || r.uri, r.description, r.uri));
       row.addEventListener("click", () => {
         method = "resources/read";
         paramsJSON = JSON.stringify({ uri: r.uri }, null, 2);
-        renderLeft();
-        renderParams();
+        renderMore();
+        renderWin();
       });
-      left.appendChild(row);
+      moreBody.appendChild(row);
     }
-    left.appendChild(groupTitle(t("debug.prompts")));
+
+    moreBody.appendChild(groupTitle(t("debug.prompts")));
     for (const p of prompts) {
       const row = el("div", { class: "dbg-row res" }, resRow(p.name, p.description));
       row.addEventListener("click", () => {
         method = "prompts/get";
         paramsJSON = JSON.stringify({ name: p.name }, null, 2);
-        renderLeft();
-        renderParams();
+        renderMore();
+        renderWin();
       });
-      left.appendChild(row);
+      moreBody.appendChild(row);
     }
 
-    // history
-    left.appendChild(groupTitle(t("debug.history")));
+    const histTitle = el("div", { class: "dbg-group dbg-hist-head" });
+    histTitle.appendChild(el("span", {}, t("debug.history")));
+    histTitle.appendChild(el("span", { class: "spacer" }));
+    histTitle.appendChild(el("button", { class: "btn link", onclick: () => { history = []; renderMore(); } }, t("debug.clear_history")));
+    moreBody.appendChild(histTitle);
     for (const h of history) {
       const row = el("div", { class: "dbg-row hist" },
         el("span", { class: "mono" }, h.time),
@@ -177,16 +280,27 @@ export function renderDebug(): HTMLElement {
         method = h.method;
         paramsJSON = JSON.stringify(h.params, null, 2);
         lastResp = h.resp as { request: unknown; response: unknown };
-        renderLeft();
-        renderParams();
+        renderMore();
+        renderWin();
         renderRight();
       });
-      left.appendChild(row);
+      moreBody.appendChild(row);
     }
   }
 
   function groupTitle(text: string): HTMLElement {
     return el("div", { class: "dbg-group" }, text);
+  }
+
+  function selectTool(name: string) {
+    tool = name;
+    method = "tools/call";
+    paramsJSON = "";
+    toolArgs = {};
+    formMode = true;
+    renderToolList();
+    renderDesc();
+    renderWin();
   }
 
   // resRow stacks a resource/prompt's name, description and (for resources)
@@ -199,24 +313,58 @@ export function renderDebug(): HTMLElement {
     return col;
   }
 
-  // --- params (middle) ---
+  searchInput.addEventListener("input", () => {
+    query = searchInput.value;
+    renderToolList();
+  });
 
-  let paramsJSON = "";
-  let formMode = true; // form vs JSON editor for tools/call
-  const midTabs = el("div", { class: "tabs" });
-  const formTab = el("button", { class: "active" }, t("debug.form"));
-  const jsonTab = el("button", {}, t("debug.json"));
-  midTabs.appendChild(formTab);
-  midTabs.appendChild(jsonTab);
+  // --- column 2: tool description ---
 
-  const formWrap = el("div", { class: "dbg-params-form" });
-  const jsonArea = el("textarea", { class: "textarea mono", spellcheck: "false" });
+  function renderDesc() {
+    clear(mid);
+    mid.appendChild(el("div", { class: "dbg-mid-title mono" }, t("debug.tool_info")));
+    const tt = tools.find((x) => x.name === tool);
+    if (!tt) {
+      mid.appendChild(emptyState("▦", t("nav.tools"), ""));
+      return;
+    }
+    const head = el("div", { class: "dbg-desc-head" });
+    head.appendChild(el("div", { class: "dbg-desc-title" },
+      el("span", { class: "dbg-desc-name mono" }, tt.name),
+      pill(tt.callable ? "ok" : "outline", tt.callable ? t("debug.callable") : t("state.readonly"), { mono: true })));
+    head.appendChild(el("div", { class: "dbg-desc-uri mono" }, "runvm://agent/tools"));
+    mid.appendChild(head);
 
-  const sendBtn = el("button", { class: "btn primary" }, t("action.send"));
-  const elapsed = el("span", { class: "mute mono" }, "");
-  const notCallableWarn = el("div", { class: "dbg-warn" });
+    mid.appendChild(el("div", { class: "section-title" }, t("table.col.description")));
+    mid.appendChild(el("div", { class: "dbg-desc-text" }, tt.description));
 
-  function renderParams() {
+    const params = paramRows(tt.inputSchema);
+    mid.appendChild(el("div", { class: "section-title" }, `${t("meta.params")} (${params.length})`));
+    if (params.length === 0) {
+      mid.appendChild(el("div", { class: "mute" }, t("state.no_params")));
+    } else {
+      const table = el("table", { class: "table" });
+      table.appendChild(el("thead", {}, el("tr", {},
+        el("th", {}, t("table.col.field")), el("th", {}, t("table.col.type")),
+        el("th", {}, t("table.col.required")), el("th", {}, t("table.col.description")),
+      )));
+      const tbody = el("tbody");
+      for (const p of params) {
+        tbody.appendChild(el("tr", {},
+          el("td", { class: "mono" }, p.field),
+          el("td", { class: "mono" }, p.type),
+          el("td", {}, p.required ? "✓" : ""),
+          el("td", {}, p.desc),
+        ));
+      }
+      table.appendChild(tbody);
+      mid.appendChild(table);
+    }
+  }
+
+  // --- column 3 top: debug window (params) ---
+
+  function renderWin() {
     clear(formWrap);
     formWrap.appendChild(el("div", { class: "dbg-field" },
       el("label", { class: "dbg-label" }, t("meta.method")),
@@ -227,7 +375,6 @@ export function renderDebug(): HTMLElement {
     // switch from; every other method uses the JSON editor as its params view.
     midTabs.style.display = isCall ? "" : "none";
 
-    let selectedTool = tools.find((x) => x.name === tool);
     if (isCall) {
       const toolSel = el("select", { class: "select" });
       for (const tt of tools.filter((x) => x.callable)) {
@@ -237,22 +384,31 @@ export function renderDebug(): HTMLElement {
       }
       toolSel.addEventListener("change", () => {
         tool = toolSel.value;
-        renderParams();
+        toolArgs = {};
+        paramsJSON = "";
+        renderToolList();
+        renderDesc();
+        renderWin();
       });
       formWrap.appendChild(el("div", { class: "dbg-field" },
         el("label", { class: "dbg-label" }, "tool"),
         toolSel));
-      selectedTool = tools.find((x) => x.name === tool);
-      if (selectedTool) buildSchemaForm(selectedTool.inputSchema, formWrap);
-      else formWrap.appendChild(el("div", { class: "mute" }, t("state.no_params")));
 
       formTab.className = formMode ? "active" : "";
       jsonTab.className = formMode ? "" : "active";
-      formWrap.style.display = formMode ? "" : "none";
-      jsonArea.style.display = formMode ? "none" : "";
+
+      if (formMode) {
+        const selectedTool = tools.find((x) => x.name === tool);
+        if (selectedTool) buildSchemaForm(selectedTool.inputSchema, formWrap);
+        else formWrap.appendChild(el("div", { class: "mute" }, t("state.no_params")));
+        formWrap.style.display = "";
+        jsonArea.style.display = "none";
+      } else {
+        formWrap.style.display = "none";
+        jsonArea.style.display = "";
+        jsonArea.value = paramsJSON;
+      }
     } else {
-      // No schema form: the JSON editor is the params view, always visible
-      // and kept in sync with the selected method/resource/prompt.
       formWrap.style.display = "none";
       jsonArea.style.display = "";
       jsonArea.value = paramsJSON;
@@ -265,20 +421,48 @@ export function renderDebug(): HTMLElement {
       return;
     }
     const props = schema.properties as Record<string, any>;
+    const required: string[] = Array.isArray(schema.required) ? schema.required : [];
     for (const [name, spec] of Object.entries(props)) {
       const ttype = Array.isArray(spec?.type) ? spec.type[0] : spec?.type;
       let ctrl: HTMLElement;
       if (ttype === "boolean") {
-        ctrl = el("input", { type: "checkbox" });
+        const cb = el("input", { type: "checkbox", checked: !!toolArgs[name] });
+        cb.addEventListener("change", () => (toolArgs[name] = cb.checked));
+        ctrl = cb;
       } else if (ttype === "number" || ttype === "integer") {
-        ctrl = el("input", { class: "input", type: "number" });
+        const num = el("input", { class: "input", type: "number" });
+        if (toolArgs[name] != null) num.value = String(toolArgs[name]);
+        num.addEventListener("input", () => (toolArgs[name] = num.value === "" ? undefined : Number(num.value)));
+        ctrl = num;
       } else {
-        ctrl = el("input", { class: "input", type: "text" });
+        const txt = el("input", { class: "input", type: "text" });
+        if (toolArgs[name] != null) txt.value = String(toolArgs[name]);
+        txt.addEventListener("input", () => (toolArgs[name] = txt.value === "" ? undefined : txt.value));
+        ctrl = txt;
       }
-      ctrl.setAttribute("data-field", name);
+      const labelText = required.includes(name) ? `${name} *` : name;
       wrap.appendChild(el("div", { class: "dbg-field" },
-        el("label", { class: "dbg-label" }, name),
+        el("label", { class: "dbg-label" }, labelText),
         ctrl));
+    }
+  }
+
+  // Sync the JSON editor (which holds {name, arguments} for tools/call) back
+  // into the canonical toolArgs. Returns false when the JSON is invalid or is
+  // not an object, in which case the caller keeps the previous args.
+  function syncJsonToArgs(): boolean {
+    try {
+      const parsed = JSON.parse(jsonArea.value.trim() || "{}");
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const args = "arguments" in parsed ? (parsed as Record<string, unknown>).arguments : parsed;
+        if (args && typeof args === "object" && !Array.isArray(args)) {
+          toolArgs = args as Record<string, unknown>;
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return false;
     }
   }
 
@@ -290,17 +474,17 @@ export function renderDebug(): HTMLElement {
         return paramsJSON.trim() ? paramsJSON : {};
       }
     }
-    const args: Record<string, unknown> = {};
-    formWrap.querySelectorAll<HTMLElement>("[data-field]").forEach((ctrl) => {
-      const name = ctrl.getAttribute("data-field")!;
-      if (ctrl instanceof HTMLInputElement && ctrl.type === "checkbox") args[name] = ctrl.checked;
-      else if (ctrl instanceof HTMLInputElement && ctrl.type === "number") args[name] = ctrl.value === "" ? undefined : Number(ctrl.value);
-      else if (ctrl instanceof HTMLInputElement) args[name] = ctrl.value === "" ? undefined : ctrl.value;
-    });
-    return { name: tool, arguments: args };
+    return { name: tool, arguments: { ...toolArgs } };
   }
 
   async function send() {
+    if (sendBtn.disabled) return;
+    if (method === "tools/call" && !formMode) {
+      if (!syncJsonToArgs()) {
+        notCallableWarn.textContent = t("error.invalid_json");
+        return;
+      }
+    }
     const params = collectParams();
     const started = performance.now();
     sendBtn.disabled = true;
@@ -318,7 +502,7 @@ export function renderDebug(): HTMLElement {
         resp: resp,
       });
       if (history.length > 20) history.pop();
-      renderLeft();
+      renderMore();
       renderRight();
     } catch (e) {
       elapsed.textContent = "";
@@ -328,17 +512,7 @@ export function renderDebug(): HTMLElement {
     }
   }
 
-  // --- result (right) ---
-
-  const rightTabs = el("div", { class: "tabs" });
-  const resultTab = el("button", { class: "active" }, t("meta.result"));
-  const rawTab = el("button", {}, t("meta.raw"));
-  const lintTab = el("button", {}, `${t("debug.schema_check")} (${0})`);
-  rightTabs.appendChild(resultTab);
-  rightTabs.appendChild(rawTab);
-  rightTabs.appendChild(lintTab);
-  let rightTab: "result" | "raw" | "lint" = "result";
-  const rightBody = el("div", { class: "dbg-right-body" });
+  // --- column 3 bottom: result ---
 
   function renderRight() {
     lintTab.textContent = `${t("debug.schema_check")} (${lint.issues.length})`;
@@ -388,13 +562,13 @@ export function renderDebug(): HTMLElement {
 
   // --- result rendering helpers ---
 
-  function renderResultNodes(result: any, method: string, last: { request: unknown; response: unknown }): HTMLElement[] {
+  function renderResultNodes(result: any, m: string, last: { request: unknown; response: unknown }): HTMLElement[] {
     // tools/call → a callResult with a `content` array that may mix text and
     // base64 images; resources/read → `contents[0]` as text or blob.
-    if (method === "tools/call" && Array.isArray(result?.content)) {
+    if (m === "tools/call" && Array.isArray(result?.content)) {
       return renderCallContent(result.content);
     }
-    if (method === "resources/read" && Array.isArray(result?.contents) && result.contents.length > 0) {
+    if (m === "resources/read" && Array.isArray(result?.contents) && result.contents.length > 0) {
       const params = (last.request as any)?.params;
       const uri = typeof params?.uri === "string" ? params.uri : "";
       return renderResourceContent(result.contents[0], uri);
@@ -472,12 +646,16 @@ export function renderDebug(): HTMLElement {
   }
 
   formTab.addEventListener("click", () => {
+    if (method === "tools/call" && !formMode) syncJsonToArgs();
     formMode = true;
-    renderParams();
+    renderWin();
   });
   jsonTab.addEventListener("click", () => {
+    if (method === "tools/call" && formMode) {
+      paramsJSON = JSON.stringify({ name: tool, arguments: toolArgs }, null, 2);
+    }
     formMode = false;
-    renderParams();
+    renderWin();
   });
   resultTab.addEventListener("click", () => { rightTab = "result"; syncRightTabs(); renderRight(); });
   rawTab.addEventListener("click", () => { rightTab = "raw"; syncRightTabs(); renderRight(); });
@@ -491,26 +669,40 @@ export function renderDebug(): HTMLElement {
   jsonArea.addEventListener("input", () => (paramsJSON = jsonArea.value));
 
   sendBtn.addEventListener("click", () => void send());
-  const sendBar = el("div", { class: "dbg-sendbar" });
-  sendBar.appendChild(sendBtn);
-  sendBar.appendChild(elapsed);
-  sendBar.appendChild(el("span", { class: "spacer" }));
-  sendBar.appendChild(notCallableWarn);
-  sendBar.appendChild(el("button", { class: "btn ghost sm", onclick: () => { paramsJSON = ""; renderParams(); } }, t("action.reset")));
-
-  mid.appendChild(el("div", { class: "dbg-mid-title mono" }, t("meta.params")));
-  mid.appendChild(midTabs);
-  mid.appendChild(formWrap);
-  mid.appendChild(jsonArea);
-  mid.appendChild(sendBar);
-
-  right.appendChild(rightTabs);
-  right.appendChild(rightBody);
+  const sendKey = (e: KeyboardEvent) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      if (document.body.contains(root) && !sendBtn.disabled) void send();
+    }
+  };
+  document.addEventListener("keydown", sendKey);
 
   const timer = setInterval(() => {
-    if (!document.body.contains(root)) clearInterval(timer);
+    if (!document.body.contains(root)) {
+      clearInterval(timer);
+      document.removeEventListener("keydown", sendKey);
+    }
   }, 1000);
 
   void load();
   return root;
+}
+
+function paramRows(schema: any): { field: string; type: string; required: boolean; desc: string }[] {
+  if (!schema || schema.type !== "object" || !schema.properties) return [];
+  const props = schema.properties as Record<string, any>;
+  const required: string[] = Array.isArray(schema.required) ? schema.required : [];
+  return Object.entries(props).map(([name, spec]) => ({
+    field: name,
+    type: schemaType(spec),
+    required: required.includes(name),
+    desc: spec?.description || "",
+  }));
+}
+
+function schemaType(spec: any): string {
+  if (!spec) return "";
+  const t = spec.type;
+  if (Array.isArray(t)) return t.join(" | ");
+  return t || "";
 }

@@ -86,17 +86,43 @@ func TestSessionsAndGpuData(t *testing.T) {
 
 func TestFlagsData(t *testing.T) {
 	set := newNamespaceSet(t)
-	f := set.flagsData()
-	flags, ok := f["flags"].([]map[string]any)
-	if !ok || len(flags) == 0 {
-		t.Fatalf("flags = %T %v", f["flags"], f["flags"])
+	flags := set.flags()
+	if len(flags) == 0 {
+		t.Fatalf("flags = %v", flags)
 	}
-	names := map[string]bool{}
-	for _, flag := range flags {
-		names[flag["name"].(string)] = true
+	byName := map[string]Flag{}
+	for _, f := range flags {
+		byName[f.Name] = f
 	}
-	if !names["max_sessions"] || !names["idle_timeout"] {
-		t.Errorf("flags missing max_sessions/idle_timeout: %v", flags)
+	for _, want := range []string{"limits.max_sessions", "limits.idle_timeout"} {
+		if _, ok := byName[want]; !ok {
+			t.Errorf("flags missing %q: %v", want, flags)
+		}
+	}
+	// Every flag carries the full annotation set the console and the design
+	// document depend on: type, mutability and persistence.
+	for _, f := range flags {
+		if f.Type == "" {
+			t.Errorf("flag %q has no type", f.Name)
+		}
+		switch f.Mutability {
+		case MutabilityRuntime, MutabilityRestart, MutabilityLocked:
+		default:
+			t.Errorf("flag %q mutability = %q, want runtime|restart|locked", f.Name, f.Mutability)
+		}
+	}
+	// The two runtime flags are the only ones a client may change.
+	if byName["limits.max_sessions"].Mutability != MutabilityRuntime {
+		t.Errorf("max_sessions mutability = %q", byName["limits.max_sessions"].Mutability)
+	}
+	if byName["limits.idle_timeout"].Mutability != MutabilityRuntime {
+		t.Errorf("idle_timeout mutability = %q", byName["limits.idle_timeout"].Mutability)
+	}
+	// Policy gates and credentials are locked (never runtime-writable).
+	for _, name := range []string{"policy.default", "policy.allow_shell", "console.password", "mcp.token"} {
+		if f, ok := byName[name]; !ok || f.Mutability != MutabilityLocked {
+			t.Errorf("flag %q must be locked, got %v", name, f)
+		}
 	}
 }
 
