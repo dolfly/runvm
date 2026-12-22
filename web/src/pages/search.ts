@@ -101,14 +101,14 @@ export function renderSearch(): HTMLElement {
 
   function toolRow(tt: ToolInfo): HTMLElement {
     const row = el("div", { class: "search-row" });
-    row.addEventListener("click", () => go(`/resources/tools?tool=${encodeURIComponent(tt.name)}`));
+    row.addEventListener("click", () => go(`/debug?tool=${encodeURIComponent(tt.name)}`));
     row.appendChild(el("div", { class: "search-row-main" },
       el("div", { class: "search-row-name mono" }, tt.name),
       el("div", { class: "search-row-desc" }, tt.description),
     ));
     row.appendChild(el("div", { class: "search-row-meta" },
       pill("neutral", "JSON", { mono: true }),
-      el("span", { class: "mono subtle" }, "runvm://tools"),
+      el("span", { class: "mono subtle" }, "runvm://agent/tools"),
     ));
     return row;
   }
@@ -146,7 +146,7 @@ export function renderSearch(): HTMLElement {
       files: files.length,
     };
     const cards = el("div", { class: "card-grid search-entry-cards" });
-    cards.appendChild(entryCard("▦", t("nav.tools"), tn("unit.tools", total.tools), "/resources/tools"));
+    cards.appendChild(entryCard("▦", t("nav.tools"), tn("unit.tools", total.tools), "/debug"));
     cards.appendChild(entryCard("▣", t("nav.screenshots"), tn("unit.screenshots", total.shots), "/resources/screenshots"));
     cards.appendChild(entryCard("▤", t("nav.files"), tn("unit.files", total.files), "/resources/files"));
     results.appendChild(cards);

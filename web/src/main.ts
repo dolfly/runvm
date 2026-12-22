@@ -6,7 +6,6 @@ import { currentRoute, isResourcesRoute, go, onNavigate, start, Route } from "./
 import { renderLogin } from "./pages/login";
 import { renderOverview } from "./pages/overview";
 import { renderSearch } from "./pages/search";
-import { renderTools } from "./pages/tools";
 import { renderScreenshots } from "./pages/screenshots";
 import { renderFiles } from "./pages/files";
 import { renderDebug } from "./pages/debug";
@@ -75,7 +74,6 @@ function renderSidebar(route: Route): HTMLElement {
   const side = el("div", { class: "sidebar" });
   const items: [string, string, Route][] = [
     ["⌕", t("nav.search"), "/resources"],
-    ["▦", t("nav.tools"), "/resources/tools"],
     ["▣", t("nav.screenshots"), "/resources/screenshots"],
     ["▤", t("nav.files"), "/resources/files"],
   ];
@@ -97,7 +95,6 @@ function renderPage(route: Route): HTMLElement {
   switch (route) {
     case "/": return renderOverview();
     case "/resources": return renderSearch();
-    case "/resources/tools": return renderTools();
     case "/resources/screenshots": return renderScreenshots();
     case "/resources/files": return renderFiles();
     case "/debug": return renderDebug();

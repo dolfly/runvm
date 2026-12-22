@@ -28,9 +28,9 @@ test("three-section navigation renders and deep links work", async ({ page }) =>
   await expect(page.locator(".backend-card")).toHaveCount(3);
 
   // deep link straight to a resource subpage renders the shell + sidebar
-  await page.goto("/resources/tools");
+  await page.goto("/resources/files");
   await expect(page.locator(".sidebar")).toBeVisible();
-  await expect(page.locator(".tools-layout")).toBeVisible();
+  await expect(page.locator(".files-layout")).toBeVisible();
 
   await page.goto("/debug");
   await expect(page.locator(".debug-layout")).toBeVisible();
@@ -89,21 +89,21 @@ test("file browser previews, edits and saves json; rejects invalid json", async 
 test("deep link login returns to the original path", async ({ page }) => {
   // Visit a deep link while logged out; after signing in the user must land
   // back on that path (§7.1), not on /.
-  await page.goto("/resources/tools");
+  await page.goto("/resources/files");
   await expect(page.locator(".login-col")).toBeVisible();
   await page.locator('input[autocomplete="username"]').fill(USER);
   await page.locator('input[type="password"]').fill(PASS);
   await page.locator(".login-btn").click();
   await expect(page.locator(".topbar")).toBeVisible({ timeout: 15000 });
-  await expect(page).toHaveURL(/\/resources\/tools/);
-  await expect(page.locator(".tools-layout")).toBeVisible();
+  await expect(page).toHaveURL(/\/resources\/files/);
+  await expect(page.locator(".files-layout")).toBeVisible();
 });
 
-test("read-only resource has no edit affordance", async ({ page }) => {
+test("read-only tool catalog has no edit affordance", async ({ page }) => {
   await login(page);
-  await page.goto("/resources/tools");
-  // the tool catalog is read-only: no "编辑" button anywhere on this page
-  await expect(page.locator(".tools-detail")).toBeVisible();
+  await page.goto("/debug");
+  // the tool catalog merged into the debug page is read-only: no "编辑" button
+  await expect(page.locator(".dbg-desc-name")).toBeVisible();
   await expect(page.locator("button", { hasText: "编辑" })).toHaveCount(0);
 });
 
@@ -163,6 +163,9 @@ test("debug page lists resource and prompt descriptions", async ({ page }) => {
   await login(page);
   await page.goto("/debug");
 
+  // resources/prompts are folded behind the "more" panel; expand it first
+  await page.locator(".dbg-more-toggle").click();
+
   // a prompt row shows its description, not just its name
   const promptRow = page.locator(".dbg-row.res", { hasText: "smoke-test-page" });
   await expect(promptRow).toContainText("Drive a real WebKit page");
@@ -176,6 +179,9 @@ test("debug page renders an image resource inline", async ({ page }) => {
   await login(page);
   await page.goto("/debug");
 
+  // resources/prompts live behind the folded "more" panel
+  await page.locator(".dbg-more-toggle").click();
+
   // select the pre-populated pixel.png resource → resources/read, then send
   await page.locator(".dbg-row.res", { hasText: "pixel.png" }).click();
   await page.locator(".dbg-sendbar .btn.primary").click();
@@ -183,4 +189,30 @@ test("debug page renders an image resource inline", async ({ page }) => {
   // the image blob is rendered as an <img>, and "view raw" stays available
   await expect(page.locator(".dbg-right-body img")).toBeVisible();
   await expect(page.locator(".dbg-img-bar button")).toHaveText("看原文");
+});
+
+test("debug page merges the tool catalog into a three-column flow", async ({ page }) => {
+  await login(page);
+  await page.goto("/debug");
+
+  // column 1 groups tools into callable / read-only and exposes a search box
+  await expect(page.locator(".dbg-search input")).toBeVisible();
+  await expect(page.locator(".dbg-group", { hasText: "可调用" })).toBeVisible();
+  await expect(page.locator(".dbg-group", { hasText: "只读" })).toBeVisible();
+
+  // default: the first callable tool is selected and described in column 2
+  const selected = page.locator(".dbg-tool-list .dbg-row.selected .mono").first();
+  await expect(selected).toBeVisible();
+  await expect(page.locator(".dbg-desc-name")).toHaveText((await selected.textContent())!.trim());
+
+  // search narrows the list (matches name and description)
+  await page.locator(".dbg-search input").fill("runvm_status");
+  await expect(page.locator(".dbg-tool-list .dbg-row", { hasText: "runvm_status" })).toBeVisible();
+  await expect(page.locator(".dbg-tool-list .dbg-row", { hasText: "h5_console" })).toHaveCount(0);
+
+  // select the callable tool and run it end-to-end in column 3
+  await page.locator(".dbg-tool-list .dbg-row", { hasText: "runvm_status" }).first().click();
+  await page.locator(".dbg-sendbar .btn.primary").click();
+  // runvm_status answers with a text content block rendered in the result pane
+  await expect(page.locator(".dbg-right-body .codeblock")).toBeVisible();
 });
