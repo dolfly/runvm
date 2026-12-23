@@ -279,6 +279,9 @@ func (s *Store) Rename(from, to string) error {
 	if src == dst {
 		return nil
 	}
+	if strings.HasPrefix(dst, src+"/") {
+		return fmt.Errorf("cannot move %q into its own subtree %q", src, dst)
+	}
 	srcFull, err := s.resolveSource(src)
 	if err != nil {
 		return err
@@ -325,6 +328,9 @@ func (s *Store) Copy(from, to string) error {
 	if src == dst {
 		return nil
 	}
+	if strings.HasPrefix(dst, src+"/") {
+		return fmt.Errorf("cannot copy %q into its own subtree %q", src, dst)
+	}
 	srcFull, err := s.resolveSource(src)
 	if err != nil {
 		return err
@@ -353,6 +359,9 @@ func (s *Store) Copy(from, to string) error {
 // inside the root, so a symlink planted in a parent directory cannot steer the
 // operation outside.
 func (s *Store) resolveSource(clean string) (string, error) {
+	if clean == "." {
+		return "", fmt.Errorf("%w: %q is the resources root", ErrTraversal, clean)
+	}
 	full := filepath.Join(s.root, clean)
 	if !s.inside(full) {
 		return "", fmt.Errorf("%w: %q escapes the resources root", ErrTraversal, clean)

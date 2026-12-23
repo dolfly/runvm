@@ -350,7 +350,7 @@ export function renderFiles(): HTMLElement {
       items: [
         { icon: "↗", label: t("files.menu.open"), sc: "Enter", action: "open" },
         { icon: "▸", label: t("files.menu.preview"), sc: "⌘P", action: "preview" },
-        { icon: "✎", label: t("files.menu.edit"), action: "edit", disabled: !writable },
+        { icon: "✎", label: t("files.menu.edit"), action: "edit", disabled: true },
         { icon: "↓", label: t("files.menu.download"), sc: "⌘S", action: "download" },
         menuSep(),
         { icon: "F2", label: t("files.menu.rename"), sc: "F2", action: "rename", disabled: !writable },
@@ -1138,9 +1138,19 @@ export function renderFiles(): HTMLElement {
   }
 
   function enterEdit() {
+    const entry = files.find((f) => f.name === lastSelected);
+    if (!entry || !canEdit(entry)) {
+      toast("danger", t("files.write_disabled"));
+      return;
+    }
     editing = true;
     dirty = false;
     void renderView();
+  }
+
+  function canEdit(entry: ResourceEntry): boolean {
+    const kind = classify(entry.name || "", entry.mimeType || "");
+    return kind !== "image" && kind !== "other";
   }
 
   function renderEditor(text: string) {

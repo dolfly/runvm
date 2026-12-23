@@ -607,12 +607,20 @@ func TestResourceOpsEndpoints(t *testing.T) {
 		{"/api/resources/rename", map[string]string{"name": "b.txt", "dest": "../evil"}},
 		{"/api/resources/copy", map[string]string{"name": "b.txt", "dest": "../evil"}},
 		{"/api/resources/delete", map[string]string{"name": "../evil"}},
+		{"/api/resources/delete", map[string]string{"name": "."}},
+		{"/api/resources/rename", map[string]string{"name": ".", "dest": "moved"}},
+		{"/api/resources/copy", map[string]string{"name": ".", "dest": "x"}},
 	} {
 		body, _ = json.Marshal(tc.body)
 		resp, _ = doReq(t, http.MethodPost, ts.URL+tc.endpoint, cookie, bytes.NewReader(body), "application/json")
 		if resp.StatusCode != http.StatusBadRequest {
-			t.Errorf("POST %s traversal = %d, want 400", tc.endpoint, resp.StatusCode)
+			t.Errorf("POST %s %v = %d, want 400", tc.endpoint, tc.body, resp.StatusCode)
 		}
+	}
+
+	// The store root must survive the rejected root-delete.
+	if _, err := store.Read("b.txt"); err != nil {
+		t.Fatalf("b.txt missing after rejected root ops: %v", err)
 	}
 }
 

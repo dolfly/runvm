@@ -540,6 +540,49 @@ func TestCopySymlinkRejected(t *testing.T) {
 	}
 }
 
+func TestRootAndSelfSubtreeRejected(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Write("a.txt", []byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Mkdir("dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write("dir/f.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Deleting the root (or any path that normalizes to it) must be refused
+	// without touching the store.
+	for _, bad := range []string{".", "./", "a/..", "dir/.."} {
+		if err := s.Delete(bad); !errors.Is(err, ErrTraversal) {
+			t.Errorf("Delete(%q) = %v, want ErrTraversal", bad, err)
+		}
+	}
+
+	// Rename/copy of the root, or into its own subtree, is refused.
+	if err := s.Rename(".", "moved"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Rename root = %v, want ErrTraversal", err)
+	}
+	if err := s.Copy(".", "copy"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Copy root = %v, want ErrTraversal", err)
+	}
+	if err := s.Copy("dir", "dir/sub"); err == nil {
+		t.Error("Copy dir into own subtree = nil error, want error")
+	}
+	if err := s.Rename("dir", "dir/sub"); err == nil {
+		t.Error("Rename dir into own subtree = nil error, want error")
+	}
+
+	// The store is intact after all rejected operations.
+	if got, err := s.Read("dir/f.txt"); err != nil || string(got) != "x" {
+		t.Fatalf("dir/f.txt after rejected ops = %q, %v", got, err)
+	}
+	if got, err := s.Read("a.txt"); err != nil || string(got) != "keep" {
+		t.Fatalf("a.txt after rejected ops = %q, %v", got, err)
+	}
+}
+
 func TestDefaultDirEnvUnset(t *testing.T) {
 	// DefaultDir is a bare relative name, not an absolute path: the caller
 	// (main) joins it with the working directory, or uses it as-is.
