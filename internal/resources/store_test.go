@@ -397,6 +397,149 @@ func TestMkdirSymlinkEscapeRejected(t *testing.T) {
 	}
 }
 
+func TestRename(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Write("a.txt", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rename("a.txt", "b.txt"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if _, err := s.Read("a.txt"); err == nil {
+		t.Error("Read(a.txt) after rename = nil error, want error")
+	}
+	got, err := s.Read("b.txt")
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("Read(b.txt) = %q, %v", got, err)
+	}
+
+	// Rename a directory (with contents) works too.
+	if err := s.Mkdir("d/inner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write("d/inner/f.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Rename("d", "moved"); err != nil {
+		t.Fatalf("Rename dir: %v", err)
+	}
+	if got, err := s.Read("moved/inner/f.txt"); err != nil || string(got) != "x" {
+		t.Fatalf("Read(moved/inner/f.txt) = %q, %v", got, err)
+	}
+}
+
+func TestRenameRejectsEscapeAndOverwrite(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Write("a.txt", []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write("b.txt", []byte("b")); err != nil {
+		t.Fatal(err)
+	}
+	// Overwrite refused.
+	if err := s.Rename("a.txt", "b.txt"); err == nil {
+		t.Error("Rename onto existing dest = nil error, want error")
+	}
+	// Traversal refused for both sides.
+	for _, tc := range [][2]string{
+		{"a.txt", "../evil"},
+		{"../evil", "x"},
+		{"a.txt", "/abs"},
+	} {
+		if err := s.Rename(tc[0], tc[1]); !errors.Is(err, ErrTraversal) {
+			t.Errorf("Rename(%q, %q) = %v, want ErrTraversal", tc[0], tc[1], err)
+		}
+	}
+	// Same path is a no-op success.
+	if err := s.Rename("a.txt", "a.txt"); err != nil {
+		t.Errorf("Rename same path = %v, want nil", err)
+	}
+}
+
+func TestRenameSymlinkEscapeRejected(t *testing.T) {
+	s := newStore(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(s.root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	// Renaming through a symlinked directory must be refused, not followed.
+	if err := s.Rename("link", "elsewhere"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Rename symlink dir = %v, want ErrTraversal", err)
+	}
+}
+
+func TestDelete(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Write("keep.txt", []byte("keep")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Mkdir("dir/sub"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Write("dir/sub/gone.txt", []byte("gone")); err != nil {
+		t.Fatal(err)
+	}
+	// Delete a directory recursively.
+	if err := s.Delete("dir"); err != nil {
+		t.Fatalf("Delete dir: %v", err)
+	}
+	if _, err := s.Read("dir/sub/gone.txt"); err == nil {
+		t.Error("Read after delete = nil error, want error")
+	}
+	// Delete a file.
+	if err := s.Delete("keep.txt"); err != nil {
+		t.Fatalf("Delete file: %v", err)
+	}
+	// Traversal refused.
+	if err := s.Delete("../evil"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Delete(../evil) = %v, want ErrTraversal", err)
+	}
+}
+
+func TestCopy(t *testing.T) {
+	s := newStore(t)
+	if _, err := s.Write("src/f.txt", []byte("content")); err != nil {
+		t.Fatal(err)
+	}
+	// Copy a directory tree.
+	if err := s.Copy("src", "dst"); err != nil {
+		t.Fatalf("Copy dir: %v", err)
+	}
+	if got, err := s.Read("dst/f.txt"); err != nil || string(got) != "content" {
+		t.Fatalf("Read(dst/f.txt) = %q, %v", got, err)
+	}
+	// The source is untouched.
+	if got, err := s.Read("src/f.txt"); err != nil || string(got) != "content" {
+		t.Fatalf("Read(src/f.txt) = %q, %v", got, err)
+	}
+	// Copy a single file.
+	if err := s.Copy("src/f.txt", "copy.txt"); err != nil {
+		t.Fatalf("Copy file: %v", err)
+	}
+	if got, err := s.Read("copy.txt"); err != nil || string(got) != "content" {
+		t.Fatalf("Read(copy.txt) = %q, %v", got, err)
+	}
+	// Overwrite refused.
+	if err := s.Copy("src/f.txt", "dst/f.txt"); err == nil {
+		t.Error("Copy onto existing dest = nil error, want error")
+	}
+	// Traversal refused.
+	if err := s.Copy("src", "../evil"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Copy to ../evil = %v, want ErrTraversal", err)
+	}
+}
+
+func TestCopySymlinkRejected(t *testing.T) {
+	s := newStore(t)
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(s.root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Copy("link", "copy"); !errors.Is(err, ErrTraversal) {
+		t.Errorf("Copy symlink source = %v, want ErrTraversal", err)
+	}
+}
+
 func TestDefaultDirEnvUnset(t *testing.T) {
 	// DefaultDir is a bare relative name, not an absolute path: the caller
 	// (main) joins it with the working directory, or uses it as-is.

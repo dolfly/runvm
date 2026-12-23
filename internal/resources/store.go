@@ -263,6 +263,184 @@ func (s *Store) Mkdir(name string) error {
 	return os.MkdirAll(full, 0o700)
 }
 
+// Rename moves a file or directory from `from` to `to`, both store-relative.
+// It refuses to move a symlink, to overwrite an existing destination, and to
+// let either side resolve outside the root. It is the store-level primitive
+// behind the console's rename and cut/paste (move) actions.
+func (s *Store) Rename(from, to string) error {
+	src, err := cleanRel(from)
+	if err != nil {
+		return err
+	}
+	dst, err := cleanRel(to)
+	if err != nil {
+		return err
+	}
+	if src == dst {
+		return nil
+	}
+	srcFull, err := s.resolveSource(src)
+	if err != nil {
+		return err
+	}
+	dstFull, err := s.prepareWrite(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(dstFull); err == nil {
+		return fmt.Errorf("destination %q already exists", dst)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.Rename(srcFull, dstFull)
+}
+
+// Delete removes a file or directory (recursively) at name. Symlinks and
+// anything that resolves outside the root are refused, never followed.
+func (s *Store) Delete(name string) error {
+	clean, err := cleanRel(name)
+	if err != nil {
+		return err
+	}
+	full, err := s.resolveSource(clean)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(full)
+}
+
+// Copy duplicates a file or directory tree from `from` to `to`. Symlinks are
+// never followed — a symlink source, or a symlink encountered inside a copied
+// directory, is an error, so a copy cannot smuggle an out-of-root reference
+// into the store.
+func (s *Store) Copy(from, to string) error {
+	src, err := cleanRel(from)
+	if err != nil {
+		return err
+	}
+	dst, err := cleanRel(to)
+	if err != nil {
+		return err
+	}
+	if src == dst {
+		return nil
+	}
+	srcFull, err := s.resolveSource(src)
+	if err != nil {
+		return err
+	}
+	if _, err := s.prepareWrite(dst); err != nil {
+		return err
+	}
+	dstFull := filepath.Join(s.root, dst)
+	if _, err := os.Lstat(dstFull); err == nil {
+		return fmt.Errorf("destination %q already exists", dst)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	fi, err := os.Stat(srcFull)
+	if err != nil {
+		return err
+	}
+	if fi.IsDir() {
+		return s.copyDir(srcFull, dst)
+	}
+	return s.copyFileTo(srcFull, dst)
+}
+
+// resolveSource validates a store-relative source path and returns its real
+// path: the leaf must not be a symlink and the fully-resolved path must stay
+// inside the root, so a symlink planted in a parent directory cannot steer the
+// operation outside.
+func (s *Store) resolveSource(clean string) (string, error) {
+	full := filepath.Join(s.root, clean)
+	if !s.inside(full) {
+		return "", fmt.Errorf("%w: %q escapes the resources root", ErrTraversal, clean)
+	}
+	if fi, err := os.Lstat(full); err != nil {
+		return "", err
+	} else if fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("%w: %q is a symlink", ErrTraversal, clean)
+	}
+	real, err := filepath.EvalSymlinks(full)
+	if err != nil {
+		return "", err
+	}
+	if !s.inside(real) {
+		return "", fmt.Errorf("%w: %q resolves outside the resources root", ErrTraversal, clean)
+	}
+	return real, nil
+}
+
+// copyDir copies the directory tree at srcDir (a real, symlink-free path
+// inside the root) to the store-relative destination dst. Directories go
+// through Mkdir and files through copyFileTo, so the copy reuses the same
+// symlink and containment discipline as upload/write/extract.
+func (s *Store) copyDir(srcDir, dst string) error {
+	if err := s.Mkdir(dst); err != nil {
+		return err
+	}
+	return filepath.WalkDir(srcDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if p == srcDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink %q cannot be copied", ErrTraversal, p)
+		}
+		rel, err := filepath.Rel(srcDir, p)
+		if err != nil {
+			return err
+		}
+		target := dst + "/" + filepath.ToSlash(rel)
+		if d.IsDir() {
+			return s.Mkdir(target)
+		}
+		return s.copyFileTo(p, target)
+	})
+}
+
+// copyFileTo streams the file at srcPath into the store at target, reusing the
+// Upload temp-file discipline so a failed copy never leaves a half-written
+// resource behind and the size cap stays enforced.
+func (s *Store) copyFileTo(srcPath, target string) error {
+	full, err := s.prepareWrite(target)
+	if err != nil {
+		return err
+	}
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	tmp, err := os.CreateTemp(filepath.Dir(full), tempPrefix+"*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after a successful rename
+
+	n, err := io.Copy(tmp, io.LimitReader(in, s.maxSize+1))
+	if err != nil {
+		tmp.Close()
+		return err
+	}
+	if n > s.maxSize {
+		tmp.Close()
+		return fmt.Errorf("%w: %d bytes exceeds limit %d bytes", ErrTooLarge, n, s.maxSize)
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, full)
+}
+
 // Read returns the raw bytes of a resource.
 func (s *Store) Read(name string) ([]byte, error) {
 	clean, err := cleanRel(name)

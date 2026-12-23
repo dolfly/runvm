@@ -29,10 +29,12 @@ test("top navigation renders and deep links work", async ({ page }) => {
   // overview page has backend cards
   await expect(page.locator(".backend-card")).toHaveCount(3);
 
-  // deep link straight to a resource subpage renders the shell + sidebar
+  // deep link straight to a resource subpage renders the file-manager shell.
+  // On the files page the sidebar is merged into the directory tree (DO-725),
+  // so there is no separate .sidebar column here.
   await page.goto("/resources/files");
-  await expect(page.locator(".sidebar")).toBeVisible();
-  await expect(page.locator(".files-layout")).toBeVisible();
+  await expect(page.locator(".files-root")).toBeVisible();
+  await expect(page.locator(".sidebar")).toHaveCount(0);
 
   await page.goto("/debug");
   await expect(page.locator(".debug-layout")).toBeVisible();
@@ -86,24 +88,24 @@ test("file browser previews, edits and saves json; rejects invalid json", async 
   await page.goto("/resources/files");
 
   // navigate into the pre-populated docs/ directory
-  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
-  await expect(page.locator(".files-list-body")).toContainText("e2e.json");
+  await page.locator(".fm-item", { hasText: "docs" }).click();
+  await expect(page.locator(".fm-list-body")).toContainText("e2e.json");
 
   // select it → json tree view
-  await page.locator(".files-list-body tr", { hasText: "e2e.json" }).click();
+  await page.locator(".fm-item", { hasText: "e2e.json" }).click();
   await expect(page.locator(".json-tree")).toBeVisible();
 
   // enter edit, type invalid json, save must be blocked with an error
-  await page.locator(".files-view-pane .editor-bar button", { hasText: "编辑" }).click();
+  await page.locator(".fm-view-head button", { hasText: "编辑" }).click();
   const editor = page.locator(".files-editor");
   await expect(editor).toBeVisible();
   await editor.fill("{ not json");
-  await page.locator(".files-view-pane .editor-bar button", { hasText: "保存" }).click();
+  await page.locator(".fm-view-head button", { hasText: "保存" }).click();
   await expect(page.locator(".error-box")).toContainText("非法 JSON");
 
   // fix it and save → toast + status bar refreshes
   await editor.fill('{"hello":"world","edited":true}');
-  await page.locator(".files-view-pane .editor-bar button", { hasText: "保存" }).click();
+  await page.locator(".fm-view-head button", { hasText: "保存" }).click();
   await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
 
   // QA regression: the save must land at runvm://files/docs/e2e.json (the real
@@ -129,8 +131,8 @@ test("json tree: collapsed nodes re-expand at any depth (DO-718)", async ({ page
     });
   });
   await page.goto("/resources/files");
-  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
-  await page.locator(".files-list-body tr", { hasText: "nested.json" }).click();
+  await page.locator(".fm-item", { hasText: "docs" }).click();
+  await page.locator(".fm-item", { hasText: "nested.json" }).click();
   await expect(page.locator(".json-tree")).toBeVisible();
 
   // The third level (b, depth 2) starts collapsed: its child key "c" is
@@ -161,48 +163,49 @@ test("file browser: new folder, search filter, and icon/list view toggle", async
   await login(page);
   await page.goto("/resources/files");
 
-  // Create a multi-level folder.
-  await page.locator(".files-list-pane .editor-bar button", { hasText: "新建文件夹" }).click();
+  // Create a multi-level folder via the toolbar's 新建 dropdown.
+  await page.locator(".fm-toolbar button", { hasText: "新建" }).click();
+  await page.locator(".fm-menu-item", { hasText: "新建文件夹" }).click();
   await page.locator(".dialog input").fill("a/b/c");
   await page.locator(".dialog button", { hasText: "创建" }).click();
   await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
-  await expect(page.locator(".files-list-body")).toContainText("a");
+  await expect(page.locator(".fm-list-body")).toContainText("a");
 
   // The multi-level directory is navigable.
-  await page.locator(".files-list-body tr", { hasText: "a" }).click();
-  await expect(page.locator(".files-list-body")).toContainText("b");
-  await page.locator(".files-list-body tr", { hasText: "b" }).click();
-  await expect(page.locator(".files-list-body")).toContainText("c");
+  await page.locator(".fm-item", { hasText: "a/" }).click();
+  await expect(page.locator(".fm-list-body")).toContainText("b");
+  await page.locator(".fm-item", { hasText: "b/" }).click();
+  await expect(page.locator(".fm-list-body")).toContainText("c");
 
   // Search filters by name.
-  await page.locator(".files-list-pane .editor-bar .search input").fill("zzz-no-match");
-  await expect(page.locator(".files-list-body")).toContainText("无结果");
-  await page.locator(".files-list-pane .editor-bar .search input").fill("c");
-  await expect(page.locator(".files-list-body")).toContainText("c");
+  await page.locator(".fm-search").fill("zzz-no-match");
+  await expect(page.locator(".fm-list-body")).toContainText("无结果");
+  await page.locator(".fm-search").fill("c");
+  await expect(page.locator(".fm-list-body")).toContainText("c");
 
   // Icon view persists in the URL query and renders the grid; back to list.
-  await page.locator(".files-list-pane .segmented button", { hasText: "图标" }).click();
+  await page.locator(".fm-toolbar .segmented button", { hasText: "图标" }).click();
   await expect(page).toHaveURL(/view=icons/);
-  await expect(page.locator(".files-icons")).toBeVisible();
-  await page.locator(".files-list-pane .segmented button", { hasText: "列表" }).click();
+  await expect(page.locator(".fm-icons")).toBeVisible();
+  await page.locator(".fm-toolbar .segmented button", { hasText: "列表" }).click();
   await expect(page).toHaveURL(/view=list/);
-  await expect(page.locator(".files-icons")).toHaveCount(0);
+  await expect(page.locator(".fm-icons")).toHaveCount(0);
 });
 
 test("icon view survives navigation into a subdirectory (DO-718 regression)", async ({ page }) => {
   await login(page);
   await page.goto("/resources/files?view=icons");
-  await expect(page.locator(".files-icons")).toBeVisible();
+  await expect(page.locator(".fm-icons")).toBeVisible();
 
   // Enter a folder while in icon view: the view must be preserved.
-  await page.locator(".file-icon", { hasText: "docs" }).click();
+  await page.locator(".fm-icon", { hasText: "docs" }).click();
   await expect(page).toHaveURL(/view=icons/);
-  await expect(page.locator(".files-icons")).toBeVisible();
+  await expect(page.locator(".fm-icons")).toBeVisible();
 
   // Selecting a file also keeps the icon view.
-  await page.locator(".file-icon", { hasText: "e2e.json" }).click();
+  await page.locator(".fm-icon", { hasText: "e2e.json" }).click();
   await expect(page).toHaveURL(/view=icons/);
-  await expect(page.locator(".files-icons")).toBeVisible();
+  await expect(page.locator(".fm-icons")).toBeVisible();
 });
 
 test("file browser: archive preview lists, reads and extracts (gz)", async ({ page }) => {
@@ -222,8 +225,8 @@ test("file browser: archive preview lists, reads and extracts (gz)", async ({ pa
   });
 
   await page.goto("/resources/files");
-  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
-  await page.locator(".files-list-body tr", { hasText: "notes.txt.gz" }).click();
+  await page.locator(".fm-item", { hasText: "docs" }).click();
+  await page.locator(".fm-item", { hasText: "notes.txt.gz" }).click();
 
   // Two-column preview: left lists the member, right shows its content.
   await expect(page.locator(".archive-split")).toBeVisible();
@@ -231,9 +234,9 @@ test("file browser: archive preview lists, reads and extracts (gz)", async ({ pa
   await expect(page.locator(".archive-view")).toContainText("archived content");
 
   // Extract into the current directory (docs/).
-  await page.locator(".files-view-pane .editor-bar button", { hasText: "解压到当前目录" }).click();
+  await page.locator(".fm-view-head button", { hasText: "解压到当前目录" }).click();
   await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
-  await expect(page.locator(".files-list-body")).toContainText("notes.txt");
+  await expect(page.locator(".fm-list-body")).toContainText("notes.txt");
 });
 
 test("deep link login returns to the original path", async ({ page }) => {
@@ -246,7 +249,7 @@ test("deep link login returns to the original path", async ({ page }) => {
   await page.locator(".login-btn").click();
   await expect(page.locator(".topbar")).toBeVisible({ timeout: 15000 });
   await expect(page).toHaveURL(/\/resources\/files/);
-  await expect(page.locator(".files-layout")).toBeVisible();
+  await expect(page.locator(".files-root")).toBeVisible();
 });
 
 test("login page renders the direction-A brand column and leaks no server readings", async ({ page }) => {

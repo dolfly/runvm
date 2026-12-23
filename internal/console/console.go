@@ -228,6 +228,14 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleUpload(w, r)
 	case r.URL.Path == "/api/resources/mkdir" && r.Method == http.MethodPost:
 		h.handleMkdir(w, r)
+	case r.URL.Path == "/api/resources/rename" && r.Method == http.MethodPost:
+		h.handleResourceRename(w, r)
+	case r.URL.Path == "/api/resources/delete" && r.Method == http.MethodPost:
+		h.handleResourceDelete(w, r)
+	case r.URL.Path == "/api/resources/copy" && r.Method == http.MethodPost:
+		h.handleResourceCopy(w, r)
+	case r.URL.Path == "/api/resources/move" && r.Method == http.MethodPost:
+		h.handleResourceMove(w, r)
 	case r.URL.Path == "/api/archive/list" && r.Method == http.MethodGet:
 		h.handleArchiveList(w, r)
 	case r.URL.Path == "/api/archive/read" && r.Method == http.MethodGet:
@@ -658,6 +666,86 @@ func (h *Handler) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name})
+}
+
+// resourceOpRequest is the shared request shape for the rename/move/copy
+// endpoints: a source store-relative path and a destination store-relative
+// path. Delete only carries Name.
+type resourceOpRequest struct {
+	Name string `json:"name"`
+	Dest string `json:"dest"`
+}
+
+func (h *Handler) decodeResourceOp(w http.ResponseWriter, r *http.Request) (resourceOpRequest, bool) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return resourceOpRequest{}, false
+	}
+	var req resourceOpRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return resourceOpRequest{}, false
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		http.Error(w, "missing name", http.StatusBadRequest)
+		return resourceOpRequest{}, false
+	}
+	return req, true
+}
+
+// handleResourceRename renames (moves) a user-store entry. It is the console's
+// rename and cut/paste write path, backed by the same Store.Rename the MCP
+// tools reuse.
+func (h *Handler) handleResourceRename(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.decodeResourceOp(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.Dest) == "" {
+		http.Error(w, "missing dest", http.StatusBadRequest)
+		return
+	}
+	if err := h.store.Rename(req.Name, req.Dest); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name, "dest": req.Dest})
+}
+
+// handleResourceMove is the cut/paste alias of rename: same validation, same
+// store primitive.
+func (h *Handler) handleResourceMove(w http.ResponseWriter, r *http.Request) {
+	h.handleResourceRename(w, r)
+}
+
+// handleResourceDelete removes a file or directory from the user store.
+func (h *Handler) handleResourceDelete(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.decodeResourceOp(w, r)
+	if !ok {
+		return
+	}
+	if err := h.store.Delete(req.Name); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name})
+}
+
+// handleResourceCopy duplicates a file or directory within the user store.
+func (h *Handler) handleResourceCopy(w http.ResponseWriter, r *http.Request) {
+	req, ok := h.decodeResourceOp(w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(req.Dest) == "" {
+		http.Error(w, "missing dest", http.StatusBadRequest)
+		return
+	}
+	if err := h.store.Copy(req.Name, req.Dest); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "name": req.Name, "dest": req.Dest})
 }
 
 // handleArchiveList returns the members of an archive file in the user store.

@@ -116,7 +116,7 @@ async function render(): Promise<void> {
   const shell = el("div", { class: "app-shell" });
   shell.appendChild(renderTopbar(route));
   const row = el("div", { class: "app-row" });
-  if (isResourcesRoute(route)) row.appendChild(renderSidebar(route));
+  if (isResourcesRoute(route) && route !== "/resources/files") row.appendChild(renderSidebar(route));
   const content = el("div", { class: "app-content" });
   content.appendChild(renderPage(route));
   row.appendChild(content);

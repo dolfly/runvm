@@ -72,6 +72,18 @@ export const api = {
   mkdir(name: string): Promise<any> {
     return req("POST", "/api/resources/mkdir", { name });
   },
+  rename(name: string, dest: string): Promise<any> {
+    return req("POST", "/api/resources/rename", { name, dest });
+  },
+  remove(name: string): Promise<any> {
+    return req("POST", "/api/resources/delete", { name });
+  },
+  copy(name: string, dest: string): Promise<any> {
+    return req("POST", "/api/resources/copy", { name, dest });
+  },
+  move(name: string, dest: string): Promise<any> {
+    return req("POST", "/api/resources/move", { name, dest });
+  },
   archiveList(name: string): Promise<{ entries: ArchiveEntry[] }> {
     return req("GET", `/api/archive/list?name=${encodeURIComponent(name)}`);
   },
