@@ -181,14 +181,15 @@ func serveHTTP(args []string) {
 	set.TokenSet = *token != ""
 
 	handler := console.New(console.Options{
-		MCP:      mcpHandler,
-		Server:   server,
-		Store:    res,
-		Status:   func() (map[string]any, error) { return set.Status() },
-		Flags:    func() (map[string]any, error) { return set.Flags() },
-		SetFlag:  set.UpdateFlag,
-		Username: consoleUser,
-		Password: consolePassword,
+		MCP:          mcpHandler,
+		Server:       server,
+		Store:        res,
+		Status:       func() (map[string]any, error) { return set.Status() },
+		Flags:        func() (map[string]any, error) { return set.Flags() },
+		SetFlag:      set.UpdateFlag,
+		CloseSession: set.CloseSession,
+		Username:     consoleUser,
+		Password:     consolePassword,
 	})
 
 	srv := &http.Server{

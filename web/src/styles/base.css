@@ -259,6 +259,15 @@ button { font: inherit; }
 .sessions-filter { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-3); flex-wrap: wrap; }
 .sessions-filter .input { flex: 1; min-width: 180px; }
 .sessions-body { min-height: 0; }
+.table .check-col { width: 28px; }
+.table .action-col { width: 1%; white-space: nowrap; text-align: right; }
+.table .chev { color: var(--c-subtle); margin-right: 4px; }
+.table tr.reclaimed td { color: var(--c-mute); }
+.table tr.detail-row td { height: auto; padding-top: var(--s-2); padding-bottom: var(--s-2); background: var(--c-surface-soft); }
+.table tbody tr.detail-row:hover { background: var(--c-surface-soft); }
+.sessions-detail { display: grid; grid-template-columns: max-content 1fr; gap: var(--s-1) var(--s-4); margin: 0; }
+.sessions-detail dt { font: 500 var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--c-mute); white-space: nowrap; }
+.sessions-detail dd { margin: 0; font: 400 var(--fs-mono-sm)/var(--lh-mono-sm) var(--font-mono); color: var(--c-body); word-break: break-all; }
 
 /* Login page (§7.1, direction A): 440px ink brand column + centered form column.
  * No card chrome, no gradient, no shadow — warm-white canvas, hairline separators

@@ -3,10 +3,10 @@
 //
 // The console is an HTTP-side addition and never replaces the MCP transport.
 // Its debug page dispatches against the in-process MCP server (not the /mcp
-// HTTP endpoint), and it is deliberately read-only: the write tools and the
-// state-changing tools are listed but have no call entry, so there is exactly
-// one place that can change runvm state — the console's own edit/upload UI and
-// the MCP transport.
+// HTTP endpoint), and the debug page is deliberately read-only: the write tools
+// and the state-changing tools are listed but have no call entry. The console's
+// own state-changing surface is the edit/upload/flags UI and the session-close
+// endpoint; everything else changes runvm state only through the MCP transport.
 package console
 
 import (
@@ -64,6 +64,10 @@ type Options struct {
 	// SetFlag applies a runtime-editable flag change (PUT /api/flags). It may
 	// be nil, in which case the write endpoint answers 503.
 	SetFlag func(name string, value json.RawMessage) (map[string]any, error)
+	// CloseSession closes one live session (backend + id) and records it in the
+	// reclaim history with the given reason (POST /api/sessions/close). It may
+	// be nil, in which case the endpoint answers 503.
+	CloseSession func(backend, session, reason string) error
 	// Username and Password are the console login credentials. The caller is
 	// responsible for generating a password when none is configured; no
 	// default password may be baked in.
@@ -80,6 +84,7 @@ type Handler struct {
 	status     func() (map[string]any, error)
 	flags      func() (map[string]any, error)
 	setFlag    func(name string, value json.RawMessage) (map[string]any, error)
+	closeSess  func(backend, session, reason string) error
 	username   string
 	password   string
 	sessions   *sessionStore
@@ -94,6 +99,7 @@ func New(o Options) http.Handler {
 		status:     o.Status,
 		flags:      o.Flags,
 		setFlag:    o.SetFlag,
+		closeSess:  o.CloseSession,
 		username:   o.Username,
 		password:   o.Password,
 		sessions:   newSessionStore(),
@@ -244,6 +250,8 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleFlagsList(w, r)
 	case r.URL.Path == "/api/flags" && r.Method == http.MethodPut:
 		h.handleFlagSet(w, r)
+	case r.URL.Path == "/api/sessions/close" && r.Method == http.MethodPost:
+		h.handleSessionsClose(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -400,6 +408,51 @@ func (h *Handler) handleFlagSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "flag": flag})
+}
+
+// handleSessionsClose closes the requested live sessions one by one. It is the
+// console's session-close write path: the console login is the auth boundary
+// (same cookie gate as every /api/ endpoint), and the frontend must confirm
+// before calling it, so a state change is never silent. Each item is closed
+// through the same teardown the close tools use, and a per-item error is
+// returned for sessions that are already gone or unknown, so a batch close
+// reports exactly which ones failed rather than failing wholesale.
+func (h *Handler) handleSessionsClose(w http.ResponseWriter, r *http.Request) {
+	if h.closeSess == nil {
+		http.Error(w, "session close is not available here", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Sessions []struct {
+			Backend string `json:"backend"`
+			Session string `json:"session"`
+		} `json:"sessions"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(req.Sessions) == 0 {
+		http.Error(w, "missing sessions", http.StatusBadRequest)
+		return
+	}
+	type result struct {
+		Backend string `json:"backend"`
+		Session string `json:"session"`
+		Error   string `json:"error,omitempty"`
+	}
+	results := make([]result, 0, len(req.Sessions))
+	closed := 0
+	for _, s := range req.Sessions {
+		item := result{Backend: s.Backend, Session: s.Session}
+		if err := h.closeSess(s.Backend, s.Session, "console"); err != nil {
+			item.Error = err.Error()
+		} else {
+			closed++
+		}
+		results = append(results, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"closed": closed, "results": results})
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the
