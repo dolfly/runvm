@@ -446,6 +446,50 @@ func TestCloseH5Idempotent(t *testing.T) {
 	}
 }
 
+func TestCloseSession(t *testing.T) {
+	_, set := New("test", Limits{})
+	id := set.H5.Add(h5.NewDetached("https://example.com", true))
+
+	if err := set.CloseSession("h5", id, "console"); err != nil {
+		t.Fatalf("CloseSession(h5) = %v", err)
+	}
+	if set.H5.Len() != 0 {
+		t.Errorf("h5 store still holds %d sessions, want 0", set.H5.Len())
+	}
+	if got := set.reclaimedSnapshot(); len(got) != 1 {
+		t.Fatalf("reclaimed = %d entries, want 1", len(got))
+	} else if got[0].Backend != "h5" || got[0].Session != id || got[0].Reason != "console" {
+		t.Errorf("reclaimed[0] = %+v, want h5/%s/console", got[0], id)
+	}
+
+	// A second close of the same id reports it as gone rather than silently
+	// succeeding (the console surface shows this per-item error).
+	if err := set.CloseSession("h5", id, "console"); err == nil {
+		t.Error("second CloseSession must report the session as unknown")
+	}
+}
+
+func TestCloseSessionErrors(t *testing.T) {
+	_, set := New("test", Limits{})
+
+	if err := set.CloseSession("h5", "h5-999", "console"); err == nil {
+		t.Error("unknown h5 session must error")
+	}
+	if err := set.CloseSession("android", "android-999", "console"); err == nil {
+		t.Error("unknown android session must error")
+	}
+	if err := set.CloseSession("ios", "ios-999", "console"); err == nil {
+		t.Error("unknown ios session must error")
+	}
+	if err := set.CloseSession("wasm", "wasm-1", "console"); err == nil {
+		t.Error("unknown backend must error")
+	}
+	// Backend matching is case-insensitive.
+	if err := set.CloseSession("H5", "h5-1", "console"); err == nil {
+		t.Error("case-insensitive H5 must still error on an unknown session, not on the backend")
+	}
+}
+
 func TestReservedErrorNamesSessions(t *testing.T) {
 	_, set := New("test", Limits{MaxSessions: 1})
 	set.H5.Add(h5.NewDetached("https://example.com", true))

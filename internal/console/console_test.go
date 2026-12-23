@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dolfly/runvm/internal/h5"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/tools"
@@ -29,14 +30,15 @@ func newConsole(t *testing.T, user, pass string, maxSize int64) (*httptest.Serve
 	set.Resources = store
 
 	h := New(Options{
-		MCP:      srv.Handler(mcp.HTTPOptions{}),
-		Server:   srv,
-		Store:    store,
-		Status:   func() (map[string]any, error) { return set.Status() },
-		Flags:    func() (map[string]any, error) { return set.Flags() },
-		SetFlag:  set.UpdateFlag,
-		Username: user,
-		Password: pass,
+		MCP:          srv.Handler(mcp.HTTPOptions{}),
+		Server:       srv,
+		Store:        store,
+		Status:       func() (map[string]any, error) { return set.Status() },
+		Flags:        func() (map[string]any, error) { return set.Flags() },
+		SetFlag:      set.UpdateFlag,
+		CloseSession: set.CloseSession,
+		Username:     user,
+		Password:     pass,
 	})
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
@@ -666,4 +668,89 @@ func TestArchiveEndpoints(t *testing.T) {
 		}
 	}
 	t.Fatalf("extracted file missing from resources: %v", rlist)
+}
+
+func TestSessionsClose(t *testing.T) {
+	ts, set, _ := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	id1 := set.H5.Add(h5.NewDetached("https://a.example", true))
+	id2 := set.H5.Add(h5.NewDetached("https://b.example", true))
+
+	// Unauthenticated close is refused like every other /api/ endpoint.
+	body, _ := json.Marshal(map[string]any{
+		"sessions": []map[string]string{{"backend": "h5", "session": id1}},
+	})
+	resp, _ := doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", "", bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated close = %d, want 401", resp.StatusCode)
+	}
+
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	// A single close returns the closed count and no per-item error.
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d: %v", resp.StatusCode, out)
+	}
+	if n, _ := out["closed"].(float64); n != 1 {
+		t.Errorf("closed = %v, want 1", out["closed"])
+	}
+	results := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results = %d items, want 1", len(results))
+	}
+	if errField, _ := results[0].(map[string]any)["error"]; errField != nil {
+		t.Errorf("result carries an unexpected error: %v", errField)
+	}
+
+	// The session is gone and the reclaim history records it with a reason.
+	st, err := set.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := st["sessions"].(map[string]any)
+	if got := len(sessions["h5"].([]map[string]any)); got != 1 {
+		t.Errorf("h5 sessions after close = %d, want 1", got)
+	}
+	reclaimed := st["reclaimed"].([]tools.Reclaimed)
+	if len(reclaimed) != 1 || reclaimed[0].Session != id1 || reclaimed[0].Reason == "" {
+		t.Fatalf("reclaimed = %+v, want one entry for %s with a reason", reclaimed, id1)
+	}
+
+	// Batch close: one live session plus one already-gone session reports the
+	// per-item error for the gone one and still closes the live one.
+	body, _ = json.Marshal(map[string]any{
+		"sessions": []map[string]string{
+			{"backend": "h5", "session": id2},
+			{"backend": "h5", "session": id1}, // already closed
+		},
+	})
+	resp, out = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch close status = %d: %v", resp.StatusCode, out)
+	}
+	if n, _ := out["closed"].(float64); n != 1 {
+		t.Errorf("batch closed = %v, want 1", out["closed"])
+	}
+	results = out["results"].([]any)
+	errCount := 0
+	for _, r := range results {
+		if m := r.(map[string]any); m["error"] != nil {
+			errCount++
+		}
+	}
+	if errCount != 1 {
+		t.Errorf("batch results should carry exactly one error, got %d", errCount)
+	}
+
+	// A malformed body is a 400, not a silent no-op.
+	resp, _ = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, strings.NewReader("{not json"), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed close = %d, want 400", resp.StatusCode)
+	}
+	// An empty sessions list is refused too.
+	body, _ = json.Marshal(map[string]any{"sessions": []any{}})
+	resp, _ = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty close = %d, want 400", resp.StatusCode)
+	}
 }

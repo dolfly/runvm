@@ -96,6 +96,11 @@ export const api = {
   setFlag(name: string, value: unknown): Promise<{ ok: boolean; flag: FlagEntry }> {
     return req("PUT", "/api/flags", { name, value });
   },
+  closeSessions(
+    items: { backend: string; session: string }[],
+  ): Promise<{ closed: number; results: CloseSessionResult[] }> {
+    return req("POST", "/api/sessions/close", { sessions: items });
+  },
 };
 
 // --- types (mirror the backend shapes) ---
@@ -150,7 +155,7 @@ export interface Status {
   limits: { max_sessions: number; idle_timeout: string };
   sessions: {
     android: AndroidSession[];
-    ios: string[];
+    ios: IosSession[];
     h5: H5Session[];
   };
   reclaimed: Reclaimed[];
@@ -168,9 +173,29 @@ export interface Monitor {
 
 export interface AndroidSession {
   session: string;
+  target: string;
+  engine: string;
   pool: number;
   last_used: string;
   engines: { in_use: number; idle: number; created: number };
+}
+
+// IosSession is one live iOS dylib session (DO-727): the dylib path (target),
+// the engine backend and the engine pool counters for the detail panel.
+export interface IosSession {
+  session: string;
+  target: string;
+  engine: string;
+  pool: number;
+  last_used: string;
+  engines: { in_use: number; idle: number; created: number };
+}
+
+// CloseSessionResult is one per-item outcome of /api/sessions/close.
+export interface CloseSessionResult {
+  backend: string;
+  session: string;
+  error?: string;
 }
 
 export interface H5Session {
@@ -178,6 +203,8 @@ export interface H5Session {
   target: string;
   last_used: string;
   state: string;
+  profile: string;
+  ephemeral: boolean;
 }
 
 export interface Reclaimed {
