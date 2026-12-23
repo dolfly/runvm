@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dolfly/runvm/internal/persist"
 	"github.com/dolfly/runvm/internal/resources"
@@ -161,7 +162,7 @@ func TestProfilesDataMetadataOnly(t *testing.T) {
 	// Only metadata keys; no content leaks.
 	for k := range p {
 		switch k {
-		case "name", "directory", "size_bytes", "last_modified", "active_sessions", "persistent":
+		case "name", "directory", "size_bytes", "size_stale", "last_modified", "active_sessions", "persistent":
 		default:
 			t.Errorf("unexpected profile field %q leaks content", k)
 		}
@@ -169,6 +170,60 @@ func TestProfilesDataMetadataOnly(t *testing.T) {
 	raw, _ := json.Marshal(profiles)
 	if strings.Contains(string(raw), "SECRET") {
 		t.Error("profile metadata leaked cookie contents")
+	}
+}
+
+func TestProfileSizeCacheHit(t *testing.T) {
+	set := newNamespaceSet(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	size1, stale1 := set.profileSizeAt(dir, now)
+	if stale1 {
+		t.Fatalf("first read must be a fresh compute, got stale=true")
+	}
+	if size1 == 0 {
+		t.Fatalf("size1 = %d, want > 0", size1)
+	}
+
+	// Grow the directory inside the TTL window: a cache hit must still return
+	// the cached size and mark it stale, without re-walking the tree.
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("world"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	size2, stale2 := set.profileSizeAt(dir, now.Add(time.Second))
+	if !stale2 {
+		t.Fatalf("second read within TTL must be a cache hit (stale=true)")
+	}
+	if size2 != size1 {
+		t.Fatalf("cache hit size = %d, want cached %d", size2, size1)
+	}
+}
+
+func TestProfileSizeCacheInvalidation(t *testing.T) {
+	set := newNamespaceSet(t)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	size1, _ := set.profileSizeAt(dir, now)
+
+	// Grow the directory and advance past the TTL: the next read must
+	// recompute and reflect the larger tree.
+	if err := os.WriteFile(filepath.Join(dir, "b.txt"), []byte("world"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	size2, stale2 := set.profileSizeAt(dir, now.Add(profileSizeTTL+time.Second))
+	if stale2 {
+		t.Fatalf("read after TTL must be a fresh compute, got stale=true")
+	}
+	if size2 <= size1 {
+		t.Fatalf("size after invalidation = %d, want > %d", size2, size1)
 	}
 }
 

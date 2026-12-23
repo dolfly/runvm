@@ -65,6 +65,13 @@ type Set struct {
 	metricsMu sync.Mutex
 	metrics   Metrics
 
+	// profileSizeMu guards profileSizes, the short-TTL cache of each profile
+	// directory's byte count behind runvm://system/profiles (DO-724). A full
+	// profile tree is too large to walk on every read; the cache holds only
+	// the byte count, never any profile content.
+	profileSizeMu sync.Mutex
+	profileSizes  map[string]profileSizeCacheEntry
+
 	// Resources is the writable resource store behind runvm://files/ URIs and
 	// the runvm_upload / runvm_write tools. It may be nil, in which case the
 	// upload/write tools answer with a clear error instead of pretending to
