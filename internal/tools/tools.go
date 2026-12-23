@@ -65,6 +65,13 @@ type Set struct {
 	metricsMu sync.Mutex
 	metrics   Metrics
 
+	// profileSizeMu guards profileSizes, the short-TTL cache of each profile
+	// directory's byte count behind runvm://system/profiles (DO-724). A full
+	// profile tree is too large to walk on every read; the cache holds only
+	// the byte count, never any profile content.
+	profileSizeMu sync.Mutex
+	profileSizes  map[string]profileSizeCacheEntry
+
 	// Resources is the writable resource store behind runvm://files/ URIs and
 	// the runvm_upload / runvm_write tools. It may be nil, in which case the
 	// upload/write tools answer with a clear error instead of pretending to
@@ -1216,6 +1223,52 @@ func (s *Set) closeAll(_ context.Context, raw json.RawMessage) (any, error) {
 	return map[string]any{"closed": closed, "count": len(closed)}, nil
 }
 
+// CloseSession closes one live session identified by backend + id, exactly
+// once, and records it in the reclaim history with the given reason. It reuses
+// the same teardown the close tools and runvm_close_all converge on, so a
+// concurrent close (idle reaper, dead sweep, watcher, or another console
+// click) cannot double-close: Store.Delete is idempotent and the loser simply
+// reports the session as gone. Backend is matched case-insensitively.
+func (s *Set) CloseSession(backend, id, reason string) error {
+	if reason == "" {
+		reason = "console"
+	}
+	switch strings.ToLower(strings.TrimSpace(backend)) {
+	case "android":
+		sess, gone := s.Android.Delete(id)
+		if !gone {
+			return fmt.Errorf("android_close: unknown session %q", id)
+		}
+		if err := sess.Close(); err != nil {
+			return fmt.Errorf("android_close: %w", err)
+		}
+		s.recordReclaim("android", id, reason)
+		return nil
+	case "ios":
+		sess, gone := s.IOS.Delete(id)
+		if !gone {
+			return fmt.Errorf("ios_close: unknown session %q", id)
+		}
+		if err := sess.Close(); err != nil {
+			return fmt.Errorf("ios_close: %w", err)
+		}
+		s.recordReclaim("ios", id, reason)
+		return nil
+	case "h5":
+		gone, err := s.closeH5(id)
+		if err != nil {
+			return fmt.Errorf("h5_close: %w", err)
+		}
+		if !gone {
+			return fmt.Errorf("h5_close: unknown session %q", id)
+		}
+		s.recordReclaim("h5", id, reason)
+		return nil
+	default:
+		return fmt.Errorf("unknown backend %q (android|ios|h5)", backend)
+	}
+}
+
 func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 	assets := android.AssetsDir()
 	lim := s.limits()
@@ -1242,7 +1295,7 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 		},
 		"sessions": map[string]any{
 			"android": s.androidDetails(),
-			"ios":     s.IOS.IDs(),
+			"ios":     s.iosDetails(),
 			"h5":      s.h5Details(),
 		},
 		"reclaimed":   s.reclaimedSnapshot(),
@@ -1375,6 +1428,8 @@ func (s *Set) androidDetails() []map[string]any {
 		st := sess.Stats()
 		entry := map[string]any{
 			"session":   id,
+			"target":    sess.Path(),
+			"engine":    sess.Engine(),
 			"pool":      sess.PoolSize(),
 			"last_used": sess.LastUsed().UTC().Format(time.RFC3339),
 			"engines": map[string]any{
@@ -1387,6 +1442,35 @@ func (s *Set) androidDetails() []map[string]any {
 			entry["hooks"] = hooks
 		}
 		out = append(out, entry)
+	}
+	return out
+}
+
+// iosDetails renders each ios session with the fields the sessions page detail
+// panel needs: the dylib path (target), the engine backend, and the engine
+// pool counters, mirroring androidDetails so the two native backends stay
+// symmetric in the console.
+func (s *Set) iosDetails() []map[string]any {
+	ids := s.IOS.IDs()
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		sess, ok := s.IOS.Get(id)
+		if !ok {
+			continue
+		}
+		st := sess.Stats()
+		out = append(out, map[string]any{
+			"session":   id,
+			"target":    sess.Path(),
+			"engine":    sess.Engine(),
+			"pool":      sess.PoolSize(),
+			"last_used": sess.LastUsed().UTC().Format(time.RFC3339),
+			"engines": map[string]any{
+				"in_use":  st.InUse,
+				"idle":    st.Idle,
+				"created": sess.EnginesCreated(),
+			},
+		})
 	}
 	return out
 }

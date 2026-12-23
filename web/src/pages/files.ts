@@ -6,7 +6,7 @@ import { go } from "../router";
 import { jsonTree, emptyState, errorState, pill, toast, confirmDialog, dialog } from "../ui";
 import { renderMarkdown } from "../markdown";
 
-type Kind = "image" | "json" | "md" | "text" | "other";
+type Kind = "image" | "json" | "md" | "text" | "doc" | "sheet" | "slides" | "pdf" | "other";
 
 interface Tree {
   name: string;
@@ -62,6 +62,10 @@ function classify(name: string, mime: string): Kind {
   if (mime === "application/json" || ext === "json") return "json";
   if (ext === "md" || ext === "markdown") return "md";
   if (mime.startsWith("text/") || TEXT.includes(ext)) return "text";
+  if (ext === "docx") return "doc";
+  if (ext === "xlsx") return "sheet";
+  if (ext === "pptx") return "slides";
+  if (ext === "pdf") return "pdf";
   return "other";
 }
 
@@ -205,6 +209,8 @@ export function renderFiles(): HTMLElement {
   let statePill: HTMLElement | null = null;
   let archiveName: string | null = null;
   let archiveSelected: string | null = null;
+  let docParas: string[] = [];
+  let docGrid: string[][] = [];
   const navHistory: string[] = [];
   let navIndex = -1;
 
@@ -350,7 +356,7 @@ export function renderFiles(): HTMLElement {
       items: [
         { icon: "↗", label: t("files.menu.open"), sc: "Enter", action: "open" },
         { icon: "▸", label: t("files.menu.preview"), sc: "⌘P", action: "preview" },
-        { icon: "✎", label: t("files.menu.edit"), action: "edit", disabled: true },
+        { icon: "✎", label: t("files.menu.edit"), action: "edit", disabled: !writable },
         { icon: "↓", label: t("files.menu.download"), sc: "⌘S", action: "download" },
         menuSep(),
         { icon: "F2", label: t("files.menu.rename"), sc: "F2", action: "rename", disabled: !writable },
@@ -917,7 +923,13 @@ export function renderFiles(): HTMLElement {
   }
 
   async function renderFileView(entry: ResourceEntry) {
-    const kind = classify(entry.name || "", entry.mimeType || "");
+    const writable = entry.writable === true;
+    let kind = classify(entry.name || "", entry.mimeType || "");
+    // The document preview/edit endpoints only serve the user store; office
+    // documents under the read-only resources/ namespace fall back to download.
+    if (!writable && (kind === "doc" || kind === "sheet" || kind === "slides")) {
+      kind = "other";
+    }
     editKind = kind;
 
     if (isArchiveName(entry.name || "")) {
@@ -928,17 +940,16 @@ export function renderFiles(): HTMLElement {
     viewBar.appendChild(kindIcon(kind, 14));
     viewBar.appendChild(el("span", { class: "mono" }, baseName(entry.name || "")));
     viewBar.appendChild(pill("neutral", extOfName(entry.name || ""), { mono: true }));
-    const writable = entry.writable === true;
     statePill = pill(writable ? "ok" : "outline", writable ? t("state.writable") : t("state.readonly"), { dot: writable ? "ok" : undefined });
     viewBar.appendChild(statePill);
     viewBar.appendChild(el("span", { class: "spacer" }));
 
     if (!writable) {
       viewBar.appendChild(el("span", { class: "mute" }, t("files.readonly_desc")));
-    } else if (!editing && kind !== "other" && kind !== "image") {
-      viewBar.appendChild(el("button", { class: "btn ghost sm", onclick: () => enterEdit() }, t("action.edit")));
+    } else if (!editing && isEditableKind(kind)) {
+      viewBar.appendChild(el("button", { class: "btn ghost sm", onclick: () => void enterEdit() }, t("action.edit")));
     }
-    if (kind === "image" || kind === "other") {
+    if (!editing && isDownloadableKind(kind)) {
       viewBar.appendChild(el("button", { class: "btn ghost sm", onclick: () => void download(entry) }, t("action.download")));
     }
     if (editing) {
@@ -947,30 +958,39 @@ export function renderFiles(): HTMLElement {
     }
 
     try {
-      const r = await api.read(entry.uri);
-      if (kind === "image") {
-        if (r.blob) {
-          const holder = el("div", { class: "img-preview" });
-          holder.appendChild(el("img", { src: blobURL(r.blob, r.mimeType || "image/png"), decoding: "async" }));
-          viewBody.appendChild(holder);
-        }
-      } else if (kind === "other") {
-        if (r.blob) viewBody.appendChild(binaryInfo(entry));
+      if (kind === "doc" || kind === "sheet" || kind === "slides") {
+        if (editing) renderDocEditor(kind);
+        else await renderDocPreview(entry);
       } else {
-        const text = r.text ?? "";
-        if (editing) renderEditor(text);
-        else if (kind === "json") {
-          try {
-            viewBody.appendChild(jsonTree(JSON.parse(text)));
-          } catch {
-            viewBody.appendChild(errorState(t("error.invalid_json"), ""));
+        const r = await api.read(entry.uri);
+        if (kind === "image") {
+          if (r.blob) {
+            const holder = el("div", { class: "img-preview" });
+            holder.appendChild(el("img", { src: blobURL(r.blob, r.mimeType || "image/png"), decoding: "async" }));
+            viewBody.appendChild(holder);
           }
-        } else if (kind === "md") {
-          const prose = el("div", { class: "prose" });
-          prose.innerHTML = renderMarkdown(text);
-          viewBody.appendChild(prose);
+        } else if (kind === "pdf") {
+          if (r.blob) {
+            viewBody.appendChild(el("iframe", { class: "pdf-frame", src: blobURL(r.blob, "application/pdf"), title: entry.name || "" }));
+          }
+        } else if (kind === "other") {
+          if (r.blob) viewBody.appendChild(binaryInfo(entry));
         } else {
-          viewBody.appendChild(el("pre", { class: "codeblock" }, text));
+          const text = r.text ?? "";
+          if (editing) renderEditor(text);
+          else if (kind === "json") {
+            try {
+              viewBody.appendChild(jsonTree(JSON.parse(text)));
+            } catch {
+              viewBody.appendChild(errorState(t("error.invalid_json"), ""));
+            }
+          } else if (kind === "md") {
+            const prose = el("div", { class: "prose" });
+            prose.innerHTML = renderMarkdown(text);
+            viewBody.appendChild(prose);
+          } else {
+            viewBody.appendChild(el("pre", { class: "codeblock" }, text));
+          }
         }
       }
     } catch (e) {
@@ -1137,20 +1157,48 @@ export function renderFiles(): HTMLElement {
     return box;
   }
 
-  function enterEdit() {
+  function isEditableKind(kind: Kind): boolean {
+    return kind === "json" || kind === "md" || kind === "text" || kind === "doc" || kind === "sheet";
+  }
+
+  function isDownloadableKind(kind: Kind): boolean {
+    return kind === "image" || kind === "other" || kind === "slides" || kind === "pdf";
+  }
+
+  function markDirty() {
+    if (dirty) return;
+    dirty = true;
+    if (statePill) {
+      statePill.className = "pill warn";
+      statePill.textContent = t("state.dirty");
+    }
+  }
+
+  async function enterEdit() {
     const entry = files.find((f) => f.name === lastSelected);
-    if (!entry || !canEdit(entry)) {
+    if (!entry) return;
+    const kind = classify(entry.name || "", entry.mimeType || "");
+    if (!isEditableKind(kind)) {
       toast("danger", t("files.write_disabled"));
+      return;
+    }
+    if (kind === "doc" || kind === "sheet") {
+      try {
+        const payload = await api.documentRead(entry.name || "");
+        docParas = payload.paragraphs || [];
+        docGrid = payload.grid || [];
+        editing = true;
+        dirty = false;
+        await renderView();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        toast("danger", t("error.load_failed"), msg);
+      }
       return;
     }
     editing = true;
     dirty = false;
     void renderView();
-  }
-
-  function canEdit(entry: ResourceEntry): boolean {
-    const kind = classify(entry.name || "", entry.mimeType || "");
-    return kind !== "image" && kind !== "other";
   }
 
   function renderEditor(text: string) {
@@ -1159,13 +1207,52 @@ export function renderFiles(): HTMLElement {
     ta.value = text;
     ta.addEventListener("input", () => {
       editContent = ta.value;
-      if (!dirty) {
-        dirty = true;
-        if (statePill) {
-          statePill.className = "pill warn";
-          statePill.textContent = t("state.dirty");
+      markDirty();
+    });
+    viewBody.appendChild(ta);
+  }
+
+  // renderDocPreview converts a docx/xlsx/pptx to HTML on the server and shows
+  // it. The server HTML-escapes every piece of document text, so innerHTML is
+  // safe here.
+  async function renderDocPreview(entry: ResourceEntry) {
+    const r = await api.documentPreview(entry.name || "");
+    const box = el("div", { class: "doc-preview" });
+    box.innerHTML = r.html || "";
+    if (!(r.html || "").trim()) {
+      viewBody.appendChild(emptyState("▤", t("empty.files.title"), t("files.doc_empty")));
+      return;
+    }
+    viewBody.appendChild(box);
+  }
+
+  // renderDocEditor renders the lightweight editor for a docx (paragraph
+  // textarea) or xlsx (cell grid).
+  function renderDocEditor(kind: Kind) {
+    if (kind === "sheet") {
+      const wrap = el("div", { class: "sheet-editor" });
+      const table = el("table", { class: "table sheet-grid" });
+      for (let r = 0; r < docGrid.length; r++) {
+        const tr = el("tr");
+        for (let c = 0; c < docGrid[r].length; c++) {
+          const input = el("input", { class: "input mono sheet-cell", value: docGrid[r][c] }) as HTMLInputElement;
+          input.addEventListener("input", () => {
+            docGrid[r][c] = input.value;
+            markDirty();
+          });
+          tr.appendChild(el("td", {}, input));
         }
+        table.appendChild(tr);
       }
+      wrap.appendChild(table);
+      viewBody.appendChild(wrap);
+      return;
+    }
+    const ta = el("textarea", { class: "textarea mono files-editor", spellcheck: "false" });
+    ta.value = docParas.join("\n");
+    ta.addEventListener("input", () => {
+      docParas = ta.value.split("\n");
+      markDirty();
     });
     viewBody.appendChild(ta);
   }
@@ -1173,6 +1260,32 @@ export function renderFiles(): HTMLElement {
   async function save() {
     const entry = files.find((f) => f.name === lastSelected);
     if (!entry) return;
+    if (editKind === "doc") {
+      try {
+        await api.documentSave(entry.name || "", { paragraphs: docParas });
+        editing = false;
+        dirty = false;
+        toast("ok", t("state.saved"));
+        await reload();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        viewBody.prepend(errorState(t("error.save_failed"), msg));
+      }
+      return;
+    }
+    if (editKind === "sheet") {
+      try {
+        await api.documentSave(entry.name || "", { grid: docGrid });
+        editing = false;
+        dirty = false;
+        toast("ok", t("state.saved"));
+        await reload();
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        viewBody.prepend(errorState(t("error.save_failed"), msg));
+      }
+      return;
+    }
     if (editKind === "json") {
       const err = validateJson(editContent);
       if (err) {
@@ -1436,11 +1549,6 @@ export function renderFiles(): HTMLElement {
   }
 
   async function openEntry(entry: ResourceEntry) {
-    if (isDocName(entry.name || "")) {
-      // Office docs preview/edit is DO-726 scope; download is the current fallback.
-      await download(entry);
-      return;
-    }
     lastSelected = entry.name || "";
     await renderFileView(entry);
   }

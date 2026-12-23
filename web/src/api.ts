@@ -93,6 +93,15 @@ export const api = {
   archiveExtract(name: string, dest: string): Promise<{ extracted: number }> {
     return req("POST", "/api/archive/extract", { name, dest });
   },
+  documentPreview(name: string): Promise<{ kind: string; html: string }> {
+    return req("GET", `/api/document/preview?name=${encodeURIComponent(name)}`);
+  },
+  documentRead(name: string): Promise<DocumentPayload> {
+    return req("GET", `/api/document/read?name=${encodeURIComponent(name)}`);
+  },
+  documentSave(name: string, payload: { paragraphs?: string[]; grid?: string[][] }): Promise<any> {
+    return req("PUT", "/api/document/save", { name, ...payload });
+  },
   debugCatalog(): Promise<any> {
     return req("GET", "/api/debug/catalog");
   },
@@ -107,6 +116,11 @@ export const api = {
   },
   setFlag(name: string, value: unknown): Promise<{ ok: boolean; flag: FlagEntry }> {
     return req("PUT", "/api/flags", { name, value });
+  },
+  closeSessions(
+    items: { backend: string; session: string }[],
+  ): Promise<{ closed: number; results: CloseSessionResult[] }> {
+    return req("POST", "/api/sessions/close", { sessions: items });
   },
 };
 
@@ -130,6 +144,14 @@ export interface ArchiveEntry {
   name: string;
   size: number;
   dir?: boolean;
+}
+
+// DocumentPayload is the editable payload for a docx (paragraphs) or xlsx
+// (grid) returned by /api/document/read.
+export interface DocumentPayload {
+  kind: string;
+  paragraphs?: string[];
+  grid?: string[][];
 }
 
 // NamespaceEntry is one top-level group in the resource browser tree: a file
@@ -162,7 +184,7 @@ export interface Status {
   limits: { max_sessions: number; idle_timeout: string };
   sessions: {
     android: AndroidSession[];
-    ios: string[];
+    ios: IosSession[];
     h5: H5Session[];
   };
   reclaimed: Reclaimed[];
@@ -180,9 +202,29 @@ export interface Monitor {
 
 export interface AndroidSession {
   session: string;
+  target: string;
+  engine: string;
   pool: number;
   last_used: string;
   engines: { in_use: number; idle: number; created: number };
+}
+
+// IosSession is one live iOS dylib session (DO-727): the dylib path (target),
+// the engine backend and the engine pool counters for the detail panel.
+export interface IosSession {
+  session: string;
+  target: string;
+  engine: string;
+  pool: number;
+  last_used: string;
+  engines: { in_use: number; idle: number; created: number };
+}
+
+// CloseSessionResult is one per-item outcome of /api/sessions/close.
+export interface CloseSessionResult {
+  backend: string;
+  session: string;
+  error?: string;
 }
 
 export interface H5Session {
@@ -190,6 +232,8 @@ export interface H5Session {
   target: string;
   last_used: string;
   state: string;
+  profile: string;
+  ephemeral: boolean;
 }
 
 export interface Reclaimed {

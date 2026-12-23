@@ -3,10 +3,10 @@
 //
 // The console is an HTTP-side addition and never replaces the MCP transport.
 // Its debug page dispatches against the in-process MCP server (not the /mcp
-// HTTP endpoint), and it is deliberately read-only: the write tools and the
-// state-changing tools are listed but have no call entry, so there is exactly
-// one place that can change runvm state — the console's own edit/upload UI and
-// the MCP transport.
+// HTTP endpoint), and the debug page is deliberately read-only: the write tools
+// and the state-changing tools are listed but have no call entry. The console's
+// own state-changing surface is the edit/upload/flags UI and the session-close
+// endpoint; everything else changes runvm state only through the MCP transport.
 package console
 
 import (
@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dolfly/runvm/internal/document"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/resources"
@@ -64,6 +65,10 @@ type Options struct {
 	// SetFlag applies a runtime-editable flag change (PUT /api/flags). It may
 	// be nil, in which case the write endpoint answers 503.
 	SetFlag func(name string, value json.RawMessage) (map[string]any, error)
+	// CloseSession closes one live session (backend + id) and records it in the
+	// reclaim history with the given reason (POST /api/sessions/close). It may
+	// be nil, in which case the endpoint answers 503.
+	CloseSession func(backend, session, reason string) error
 	// Username and Password are the console login credentials. The caller is
 	// responsible for generating a password when none is configured; no
 	// default password may be baked in.
@@ -80,6 +85,7 @@ type Handler struct {
 	status     func() (map[string]any, error)
 	flags      func() (map[string]any, error)
 	setFlag    func(name string, value json.RawMessage) (map[string]any, error)
+	closeSess  func(backend, session, reason string) error
 	username   string
 	password   string
 	sessions   *sessionStore
@@ -94,6 +100,7 @@ func New(o Options) http.Handler {
 		status:     o.Status,
 		flags:      o.Flags,
 		setFlag:    o.SetFlag,
+		closeSess:  o.CloseSession,
 		username:   o.Username,
 		password:   o.Password,
 		sessions:   newSessionStore(),
@@ -242,6 +249,12 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleArchiveRead(w, r)
 	case r.URL.Path == "/api/archive/extract" && r.Method == http.MethodPost:
 		h.handleArchiveExtract(w, r)
+	case r.URL.Path == "/api/document/preview" && r.Method == http.MethodGet:
+		h.handleDocumentPreview(w, r)
+	case r.URL.Path == "/api/document/read" && r.Method == http.MethodGet:
+		h.handleDocumentRead(w, r)
+	case r.URL.Path == "/api/document/save" && r.Method == http.MethodPut:
+		h.handleDocumentSave(w, r)
 	case r.URL.Path == "/api/debug/catalog" && r.Method == http.MethodGet:
 		h.handleDebugCatalog(w, r)
 	case r.URL.Path == "/api/debug/lint" && r.Method == http.MethodGet:
@@ -252,6 +265,8 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleFlagsList(w, r)
 	case r.URL.Path == "/api/flags" && r.Method == http.MethodPut:
 		h.handleFlagSet(w, r)
+	case r.URL.Path == "/api/sessions/close" && r.Method == http.MethodPost:
+		h.handleSessionsClose(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -408,6 +423,51 @@ func (h *Handler) handleFlagSet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "flag": flag})
+}
+
+// handleSessionsClose closes the requested live sessions one by one. It is the
+// console's session-close write path: the console login is the auth boundary
+// (same cookie gate as every /api/ endpoint), and the frontend must confirm
+// before calling it, so a state change is never silent. Each item is closed
+// through the same teardown the close tools use, and a per-item error is
+// returned for sessions that are already gone or unknown, so a batch close
+// reports exactly which ones failed rather than failing wholesale.
+func (h *Handler) handleSessionsClose(w http.ResponseWriter, r *http.Request) {
+	if h.closeSess == nil {
+		http.Error(w, "session close is not available here", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Sessions []struct {
+			Backend string `json:"backend"`
+			Session string `json:"session"`
+		} `json:"sessions"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if len(req.Sessions) == 0 {
+		http.Error(w, "missing sessions", http.StatusBadRequest)
+		return
+	}
+	type result struct {
+		Backend string `json:"backend"`
+		Session string `json:"session"`
+		Error   string `json:"error,omitempty"`
+	}
+	results := make([]result, 0, len(req.Sessions))
+	closed := 0
+	for _, s := range req.Sessions {
+		item := result{Backend: s.Backend, Session: s.Session}
+		if err := h.closeSess(s.Backend, s.Session, "console"); err != nil {
+			item.Error = err.Error()
+		} else {
+			closed++
+		}
+		results = append(results, item)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"closed": closed, "results": results})
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the
@@ -833,6 +893,157 @@ func (h *Handler) limit() int64 {
 		return m
 	}
 	return resources.DefaultMaxSize
+}
+
+// --- document preview / edit ----------------------------------------------
+
+// handleDocumentPreview converts a docx/xlsx/pptx in the user store to an HTML
+// fragment for the file browser's preview column. pdf is not converted here:
+// the frontend embeds the raw bytes in the browser's own PDF viewer.
+func (h *Handler) handleDocumentPreview(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	kind, ok := document.KindFromName(name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	data, err := h.store.Read(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	html, err := document.Preview(kind, data)
+	if err != nil {
+		writeDocErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"kind": string(kind), "html": html})
+}
+
+// handleDocumentRead returns the editable payload for a docx (paragraphs) or
+// xlsx (cell grid). pptx and pdf are read-only and answered with 400.
+func (h *Handler) handleDocumentRead(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	kind, ok := document.KindFromName(name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	if !kind.Editable() {
+		http.Error(w, string(kind)+" is read-only", http.StatusBadRequest)
+		return
+	}
+	data, err := h.store.Read(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out := map[string]any{"kind": string(kind)}
+	switch kind {
+	case document.KindDocx:
+		paras, err := document.DocxParagraphs(data)
+		if err != nil {
+			writeDocErr(w, err)
+			return
+		}
+		out["paragraphs"] = paras
+	case document.KindXlsx:
+		grid, err := document.XlsxGrid(data)
+		if err != nil {
+			writeDocErr(w, err)
+			return
+		}
+		out["grid"] = grid
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleDocumentSave applies a lightweight edit to a docx (paragraph text) or
+// xlsx (cell grid) and writes the rewritten package back through the store.
+// The kind is derived from the filename, not trusted from the client.
+func (h *Handler) handleDocumentSave(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name       string     `json:"name"`
+		Paragraphs []string   `json:"paragraphs"`
+		Grid       [][]string `json:"grid"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, h.limit()+1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	kind, ok := document.KindFromName(req.Name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	if !kind.Editable() {
+		http.Error(w, string(kind)+" is read-only", http.StatusBadRequest)
+		return
+	}
+	// The edit payload must match the kind derived from the filename: a docx
+	// save must carry paragraphs, an xlsx save must carry a grid. Otherwise a
+	// mismatched body (e.g. {paragraphs} against an .xlsx) would silently wipe
+	// the sheet.
+	switch kind {
+	case document.KindDocx:
+		if req.Paragraphs == nil {
+			http.Error(w, "missing paragraphs for docx", http.StatusBadRequest)
+			return
+		}
+	case document.KindXlsx:
+		if req.Grid == nil {
+			http.Error(w, "missing grid for xlsx", http.StatusBadRequest)
+			return
+		}
+	}
+	original, err := h.store.Read(req.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var rewritten []byte
+	switch kind {
+	case document.KindDocx:
+		rewritten, err = document.DocxWriteParagraphs(original, req.Paragraphs)
+	case document.KindXlsx:
+		rewritten, err = document.XlsxWriteGrid(original, req.Grid)
+	}
+	if err != nil {
+		writeDocErr(w, err)
+		return
+	}
+	meta, err := h.store.Write(req.Name, rewritten)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, resources.ErrTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
+// writeDocErr maps a document package error to an HTTP status: oversized
+// documents are 413, everything else is a 400 with the message in the body.
+func writeDocErr(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, document.ErrTooLarge) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	http.Error(w, err.Error(), status)
 }
 
 // --- debug page ------------------------------------------------------------

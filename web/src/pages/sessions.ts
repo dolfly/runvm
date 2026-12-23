@@ -2,10 +2,16 @@ import { el } from "../dom";
 import { api, Status } from "../api";
 import { t } from "../i18n";
 import { fmtTimeShort } from "../format";
-import { pill, errorState } from "../ui";
+import { pill, errorState, toast, confirmDialog } from "../ui";
 
 type StatusSeg = "active" | "all" | "reclaimed";
 type Backend = "all" | "android" | "ios" | "h5";
+
+interface Engines {
+  in_use: number;
+  idle: number;
+  created: number;
+}
 
 interface Row {
   kind: "live" | "reclaimed";
@@ -16,6 +22,13 @@ interface Row {
   status: string;
   statusVariant: "ok" | "warn" | "outline";
   statusMono: boolean;
+  // Live-only detail fields (target/profile/state/last_used/engines, DO-727).
+  state?: string;
+  profile?: string;
+  ephemeral?: boolean;
+  engine?: string;
+  pool?: number;
+  engines?: Engines;
 }
 
 // readBackend pulls the initial backend filter from the query string, so the
@@ -24,6 +37,12 @@ function readBackend(): Backend {
   const b = new URLSearchParams(window.location.search).get("backend");
   if (b === "android" || b === "ios" || b === "h5") return b;
   return "all";
+}
+
+// rowKey identifies a row uniquely for selection/expansion bookkeeping. The
+// separator cannot appear in a backend or session id, so it is unambiguous.
+function rowKey(r: Row): string {
+  return `${r.backend}\u0000${r.session}`;
 }
 
 export function renderSessions(): HTMLElement {
@@ -36,8 +55,13 @@ export function renderSessions(): HTMLElement {
   const liveDot = el("span", { class: "dot ok" });
   autoRef.appendChild(liveDot);
   autoRef.appendChild(document.createTextNode(t("overview.auto_refresh")));
+  const closeSelectedBtn = el("button", {
+    class: "btn danger sm",
+    onclick: () => void closeSelected(),
+  }, t("sessions.close_selected"));
   const refreshBtn = el("button", { class: "btn ghost sm", onclick: () => void load() }, "↻ " + t("action.refresh"));
   titleRow.appendChild(autoRef);
+  titleRow.appendChild(closeSelectedBtn);
   titleRow.appendChild(refreshBtn);
   header.appendChild(titleRow);
   header.appendChild(el("div", { class: "page-sub" }, t("page.sessions.subtitle")));
@@ -48,6 +72,8 @@ export function renderSessions(): HTMLElement {
   let query = "";
   let last: Status | null = null;
   let broken = 0;
+  const selected = new Set<string>();
+  const expanded = new Set<string>();
 
   // Filter bar: search + backend + status segment.
   const filterBar = el("div", { class: "sessions-filter" });
@@ -105,6 +131,13 @@ export function renderSessions(): HTMLElement {
   const listHost = el("div", { class: "sessions-body" });
   root.appendChild(listHost);
 
+  function syncBatch() {
+    const n = selected.size;
+    closeSelectedBtn.disabled = n === 0;
+    closeSelectedBtn.textContent = n > 0 ? `${t("sessions.close_selected")} (${n})` : t("sessions.close_selected");
+  }
+  syncBatch();
+
   async function load() {
     try {
       last = await api.status();
@@ -126,7 +159,15 @@ export function renderSessions(): HTMLElement {
     if (!last) return;
     const rows = buildRows(last);
     const shown = rows.filter(matches);
+    // Prune the selection to live rows that still exist: a reaper, another
+    // console, or the MCP transport may have closed a selected session since
+    // we selected it, and a stale key would only inflate the batch count.
+    const liveKeys = new Set(rows.filter((r) => r.kind === "live").map(rowKey));
+    for (const k of [...selected]) {
+      if (!liveKeys.has(k)) selected.delete(k);
+    }
     listHost.replaceChildren(renderTable(shown));
+    syncBatch();
   }
 
   function matches(r: Row): boolean {
@@ -144,40 +185,175 @@ export function renderSessions(): HTMLElement {
 
     const table = el("table", { class: "table" });
     const thead = el("thead", {}, el("tr", {},
+      el("th", { class: "check-col" }),
       el("th", {}, t("table.col.backend")),
       el("th", {}, t("table.col.session")),
       el("th", {}, t("table.col.target")),
       el("th", {}, t("table.col.last_used")),
       el("th", {}, t("table.col.state")),
+      el("th", { class: "action-col" }, t("table.col.action")),
     ));
     const tbody = el("tbody");
     for (const r of rows) {
-      const status = pill(r.statusVariant, r.status, { mono: r.statusMono });
-      tbody.appendChild(el("tr", {},
-        el("td", { class: "mono" }, r.backend),
-        el("td", { class: "mono" }, r.session),
-        el("td", { class: "mono", title: r.target }, r.target || "—"),
-        el("td", { class: "mono" }, r.lastUsed ? fmtTimeShort(r.lastUsed) : "—"),
-        el("td", {}, status),
-      ));
+      tbody.appendChild(renderRow(r));
+      if (expanded.has(rowKey(r))) tbody.appendChild(renderDetailRow(r));
     }
     table.appendChild(thead);
     table.appendChild(tbody);
     return table;
   }
 
+  function renderRow(r: Row): HTMLElement {
+    const key = rowKey(r);
+    const isLive = r.kind === "live";
+
+    const cb = el("input", { type: "checkbox", checked: selected.has(key) }) as HTMLInputElement;
+    cb.disabled = !isLive;
+    cb.addEventListener("click", (e) => e.stopPropagation());
+    cb.addEventListener("change", () => {
+      if (cb.checked) selected.add(key);
+      else selected.delete(key);
+      syncBatch();
+      // re-render just this row's selected class without rebuilding the table
+      tr.className = rowClass();
+    });
+
+    const status = pill(r.statusVariant, r.status, { mono: r.statusMono });
+
+    const closeCell = isLive
+      ? el("button", { class: "btn danger sm", onclick: (e: Event) => { e.stopPropagation(); void closeOne(r); } }, t("sessions.close"))
+      : el("span", { class: "mute" }, t("sessions.detail.no_close"));
+
+    const chevron = el("span", { class: "chev" }, expanded.has(key) ? "▾" : "▸");
+
+    function rowClass(): string {
+      let c = "";
+      if (!isLive) c = "reclaimed";
+      if (selected.has(key)) c += " selected";
+      return c;
+    }
+
+    const tr = el("tr", { class: rowClass() });
+    tr.appendChild(el("td", { class: "check-col" }, cb));
+    tr.appendChild(el("td", { class: "mono" }, r.backend));
+    tr.appendChild(el("td", { class: "mono", style: "cursor:pointer" }, chevron, r.session));
+    tr.appendChild(el("td", { class: "mono", title: r.target }, r.target || "—"));
+    tr.appendChild(el("td", { class: "mono" }, r.lastUsed ? fmtTimeShort(r.lastUsed) : "—"));
+    tr.appendChild(el("td", {}, status));
+    tr.appendChild(el("td", { class: "action-col" }, closeCell));
+
+    // Clicking anywhere on the row (except the checkbox and close button, which
+    // stop propagation) toggles the detail panel.
+    tr.addEventListener("click", () => toggleExpanded(key));
+    return tr;
+  }
+
+  function renderDetailRow(r: Row): HTMLElement {
+    const td = el("td", { colspan: 7 });
+    td.appendChild(renderDetail(r));
+    return el("tr", { class: "detail-row" }, td);
+  }
+
+  function renderDetail(r: Row): HTMLElement {
+    const dl = el("dl", { class: "sessions-detail" });
+    const fields: [string, string][] = [];
+    if (r.kind === "live") {
+      fields.push([t("table.col.backend"), r.backend]);
+      fields.push([t("table.col.session"), r.session]);
+      fields.push([t("table.col.target"), r.target || "—"]);
+      fields.push([t("table.col.state"), r.state ?? t("sessions.state.active")]);
+      fields.push([t("table.col.last_used"), r.lastUsed ? fmtTimeShort(r.lastUsed) : "—"]);
+      if (r.engine) fields.push([t("sessions.detail.engine"), r.engine]);
+      if (r.pool !== undefined) fields.push([t("table.col.pool"), String(r.pool)]);
+      if (r.engines) {
+        fields.push([t("table.col.engines"), t("sessions.detail.engines_count", {
+          in_use: r.engines.in_use,
+          idle: r.engines.idle,
+          created: r.engines.created,
+        })]);
+      }
+      if (r.profile !== undefined) fields.push([t("sessions.detail.profile"), r.profile || "—"]);
+      if (r.ephemeral !== undefined) fields.push([t("sessions.detail.ephemeral"), r.ephemeral ? t("sessions.detail.ephemeral_yes") : t("sessions.detail.ephemeral_no")]);
+    } else {
+      fields.push([t("table.col.backend"), r.backend]);
+      fields.push([t("table.col.session"), r.session]);
+      fields.push([t("meta.reclaimed"), r.status]);
+      fields.push([t("table.col.last_used"), r.lastUsed ? fmtTimeShort(r.lastUsed) : "—"]);
+    }
+    for (const [k, v] of fields) {
+      dl.appendChild(el("div", { class: "row" }, el("dt", {}, k), el("dd", {}, v)));
+    }
+    return dl;
+  }
+
+  function toggleExpanded(key: string) {
+    if (expanded.has(key)) expanded.delete(key);
+    else expanded.add(key);
+    draw();
+  }
+
+  async function closeOne(r: Row) {
+    const ok = await confirmDialog(
+      t("sessions.close_confirm_title"),
+      t("sessions.close_confirm_body", { n: 1, list: r.session }),
+      { confirmText: t("sessions.close"), danger: true },
+    );
+    if (!ok) return;
+    await doClose([{ backend: r.backend, session: r.session }]);
+  }
+
+  async function closeSelected() {
+    if (!last) return;
+    const items: { backend: string; session: string }[] = [];
+    for (const r of buildRows(last)) {
+      if (r.kind === "live" && selected.has(rowKey(r))) {
+        items.push({ backend: r.backend, session: r.session });
+      }
+    }
+    if (items.length === 0) return;
+    const list = items.map((i) => i.session).join(", ");
+    const ok = await confirmDialog(
+      t("sessions.close_confirm_title"),
+      t("sessions.close_confirm_body", { n: items.length, list }),
+      { confirmText: t("sessions.close"), danger: true },
+    );
+    if (!ok) return;
+    await doClose(items);
+  }
+
+  async function doClose(items: { backend: string; session: string }[]) {
+    try {
+      const res = await api.closeSessions(items);
+      const failed = (res.results || []).filter((r) => r.error);
+      if (failed.length === 0) {
+        toast("ok", t("sessions.close_ok", { n: res.closed }));
+      } else {
+        toast("warn", t("sessions.close_failed"), failed.map((f) => `${f.session}: ${f.error}`).join("\n"));
+      }
+      // Drop the successfully closed sessions from the selection.
+      for (const r of res.results || []) {
+        if (!r.error) selected.delete(`${r.backend}\u0000${r.session}`);
+      }
+      await load();
+    } catch (e) {
+      toast("danger", t("sessions.close_failed"), e instanceof Error ? e.message : String(e));
+    }
+  }
+
   function buildRows(st: Status): Row[] {
     const rows: Row[] = [];
     for (const a of st.sessions.android) {
       rows.push({
-        kind: "live", backend: "android", session: a.session, target: "—",
+        kind: "live", backend: "android", session: a.session, target: a.target || "—",
         lastUsed: a.last_used, status: t("sessions.state.active"), statusVariant: "ok", statusMono: false,
+        engine: a.engine, pool: a.pool, engines: a.engines,
       });
     }
-    for (const id of st.sessions.ios) {
+    for (const i of st.sessions.ios) {
       rows.push({
-        kind: "live", backend: "ios", session: id, target: "—",
-        lastUsed: "", status: t("sessions.state.active"), statusVariant: "ok", statusMono: false,
+        kind: "live", backend: "ios", session: i.session, target: i.target || "—",
+        lastUsed: i.last_used, status: t("sessions.state.active"), statusVariant: "ok", statusMono: false,
+        engine: i.engine, pool: i.pool, engines: i.engines,
       });
     }
     for (const h of st.sessions.h5) {
@@ -187,6 +363,7 @@ export function renderSessions(): HTMLElement {
         lastUsed: h.last_used,
         status: dead ? t("sessions.state.dead") : t("sessions.state.active"),
         statusVariant: dead ? "warn" : "ok", statusMono: false,
+        state: dead ? "dead" : "alive", profile: h.profile, ephemeral: h.ephemeral,
       });
     }
     for (const r of st.reclaimed) {

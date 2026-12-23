@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/dolfly/runvm/internal/h5"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/tools"
@@ -29,14 +30,15 @@ func newConsole(t *testing.T, user, pass string, maxSize int64) (*httptest.Serve
 	set.Resources = store
 
 	h := New(Options{
-		MCP:      srv.Handler(mcp.HTTPOptions{}),
-		Server:   srv,
-		Store:    store,
-		Status:   func() (map[string]any, error) { return set.Status() },
-		Flags:    func() (map[string]any, error) { return set.Flags() },
-		SetFlag:  set.UpdateFlag,
-		Username: user,
-		Password: pass,
+		MCP:          srv.Handler(mcp.HTTPOptions{}),
+		Server:       srv,
+		Store:        store,
+		Status:       func() (map[string]any, error) { return set.Status() },
+		Flags:        func() (map[string]any, error) { return set.Flags() },
+		SetFlag:      set.UpdateFlag,
+		CloseSession: set.CloseSession,
+		Username:     user,
+		Password:     pass,
 	})
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
@@ -745,4 +747,266 @@ func TestArchiveEndpoints(t *testing.T) {
 		}
 	}
 	t.Fatalf("extracted file missing from resources: %v", rlist)
+}
+
+func TestSessionsClose(t *testing.T) {
+	ts, set, _ := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	id1 := set.H5.Add(h5.NewDetached("https://a.example", true))
+	id2 := set.H5.Add(h5.NewDetached("https://b.example", true))
+
+	// Unauthenticated close is refused like every other /api/ endpoint.
+	body, _ := json.Marshal(map[string]any{
+		"sessions": []map[string]string{{"backend": "h5", "session": id1}},
+	})
+	resp, _ := doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", "", bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated close = %d, want 401", resp.StatusCode)
+	}
+
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	// A single close returns the closed count and no per-item error.
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("close status = %d: %v", resp.StatusCode, out)
+	}
+	if n, _ := out["closed"].(float64); n != 1 {
+		t.Errorf("closed = %v, want 1", out["closed"])
+	}
+	results := out["results"].([]any)
+	if len(results) != 1 {
+		t.Fatalf("results = %d items, want 1", len(results))
+	}
+	if errField, _ := results[0].(map[string]any)["error"]; errField != nil {
+		t.Errorf("result carries an unexpected error: %v", errField)
+	}
+
+	// The session is gone and the reclaim history records it with a reason.
+	st, err := set.Status()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessions := st["sessions"].(map[string]any)
+	if got := len(sessions["h5"].([]map[string]any)); got != 1 {
+		t.Errorf("h5 sessions after close = %d, want 1", got)
+	}
+	reclaimed := st["reclaimed"].([]tools.Reclaimed)
+	if len(reclaimed) != 1 || reclaimed[0].Session != id1 || reclaimed[0].Reason == "" {
+		t.Fatalf("reclaimed = %+v, want one entry for %s with a reason", reclaimed, id1)
+	}
+
+	// Batch close: one live session plus one already-gone session reports the
+	// per-item error for the gone one and still closes the live one.
+	body, _ = json.Marshal(map[string]any{
+		"sessions": []map[string]string{
+			{"backend": "h5", "session": id2},
+			{"backend": "h5", "session": id1}, // already closed
+		},
+	})
+	resp, out = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("batch close status = %d: %v", resp.StatusCode, out)
+	}
+	if n, _ := out["closed"].(float64); n != 1 {
+		t.Errorf("batch closed = %v, want 1", out["closed"])
+	}
+	results = out["results"].([]any)
+	errCount := 0
+	for _, r := range results {
+		if m := r.(map[string]any); m["error"] != nil {
+			errCount++
+		}
+	}
+	if errCount != 1 {
+		t.Errorf("batch results should carry exactly one error, got %d", errCount)
+	}
+
+	// A malformed body is a 400, not a silent no-op.
+	resp, _ = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, strings.NewReader("{not json"), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed close = %d, want 400", resp.StatusCode)
+	}
+	// An empty sessions list is refused too.
+	body, _ = json.Marshal(map[string]any{"sessions": []any{}})
+	resp, _ = doReq(t, http.MethodPost, ts.URL+"/api/sessions/close", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty close = %d, want 400", resp.StatusCode)
+	}
+}
+
+const testWMLNS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+const testSMLNS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+// docxTestBytes builds a minimal docx with two paragraphs.
+func docxTestBytes(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="` + testWMLNS + `"><w:body><w:p><w:r><w:t>hello</w:t></w:r></w:p><w:p><w:r><w:t>world</w:t></w:r></w:p></w:body></w:document>`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+// xlsxTestBytes builds a minimal xlsx with two cells.
+func xlsxTestBytes(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	sst, _ := zw.Create("xl/sharedStrings.xml")
+	sst.Write([]byte(`<sst xmlns="` + testSMLNS + `"><si><t>alpha</t></si><si><t>beta</t></si></sst>`))
+	sheet, _ := zw.Create("xl/worksheets/sheet1.xml")
+	sheet.Write([]byte(`<worksheet xmlns="` + testSMLNS + `"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>7</v></c></row></sheetData></worksheet>`))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestDocumentPreviewReadSave(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	if _, err := store.Write("docs/report.docx", docxTestBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Preview renders the paragraph text.
+	resp, out := doReq(t, http.MethodGet, ts.URL+"/api/document/preview?name="+url.QueryEscape("docs/report.docx"), cookie, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("preview status = %d: %v", resp.StatusCode, out)
+	}
+	if html, _ := out["html"].(string); !strings.Contains(html, "hello") {
+		t.Errorf("preview html missing text: %v", out)
+	}
+
+	// Read returns the paragraph list.
+	_, read := doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("docs/report.docx"), cookie, nil, "")
+	paras, _ := read["paragraphs"].([]any)
+	if len(paras) != 2 || paras[0] != "hello" || paras[1] != "world" {
+		t.Fatalf("paragraphs = %v", read)
+	}
+
+	// Save rewrites the package; re-reading via the endpoint sees the new text.
+	body, _ := json.Marshal(map[string]any{"name": "docs/report.docx", "paragraphs": []string{"edited one", "edited two"}})
+	resp, out = doReq(t, http.MethodPut, ts.URL+"/api/document/save", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save status = %d: %v", resp.StatusCode, out)
+	}
+	_, read = doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("docs/report.docx"), cookie, nil, "")
+	paras, _ = read["paragraphs"].([]any)
+	if len(paras) != 2 || paras[0] != "edited one" || paras[1] != "edited two" {
+		t.Errorf("paragraphs after save = %v", read)
+	}
+}
+
+func TestDocumentXlsxSaveRoundTrip(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	if _, err := store.Write("book.xlsx", xlsxTestBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	_, read := doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("book.xlsx"), cookie, nil, "")
+	grid, _ := read["grid"].([]any)
+	if len(grid) != 1 {
+		t.Fatalf("grid = %v", read)
+	}
+	row := grid[0].([]any)
+	if row[0] != "alpha" || row[1] != "7" {
+		t.Fatalf("grid row = %v", row)
+	}
+
+	body, _ := json.Marshal(map[string]any{"name": "book.xlsx", "grid": [][]string{{"beta", "8"}}})
+	resp, out := doReq(t, http.MethodPut, ts.URL+"/api/document/save", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("save status = %d: %v", resp.StatusCode, out)
+	}
+	_, read = doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("book.xlsx"), cookie, nil, "")
+	grid, _ = read["grid"].([]any)
+	row = grid[0].([]any)
+	if row[0] != "beta" || row[1] != "8" {
+		t.Errorf("grid after save = %v", read)
+	}
+}
+
+func pptxTestBytes(t *testing.T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, _ := zw.Create("ppt/slides/slide1.xml")
+	w.Write([]byte(`<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:p><a:r><a:t>slide text</a:t></a:r></a:p></p:sld>`))
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestDocumentReadOnlyKinds(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	if _, err := store.Write("deck.pptx", pptxTestBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	// pptx preview is allowed (it has no editable payload).
+	resp, out := doReq(t, http.MethodGet, ts.URL+"/api/document/preview?name="+url.QueryEscape("deck.pptx"), cookie, nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("pptx preview status = %d, want 200: %v", resp.StatusCode, out)
+	}
+	// pptx read (edit payload) is refused: read-only.
+	resp, _ = doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("deck.pptx"), cookie, nil, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("pptx read status = %d, want 400", resp.StatusCode)
+	}
+	// pdf has no server-side conversion.
+	resp, _ = doReq(t, http.MethodGet, ts.URL+"/api/document/preview?name="+url.QueryEscape("x.pdf"), cookie, nil, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("pdf preview status = %d, want 400", resp.StatusCode)
+	}
+	// Unknown extension is refused.
+	resp, _ = doReq(t, http.MethodGet, ts.URL+"/api/document/preview?name="+url.QueryEscape("x.txt"), cookie, nil, "")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("txt preview status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestDocumentSavePayloadMismatch(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "s3cret", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "s3cret")
+
+	if _, err := store.Write("book.xlsx", xlsxTestBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	// xlsx with a paragraphs payload (no grid) must be refused, not wipe the
+	// sheet (QA C15).
+	body, _ := json.Marshal(map[string]any{"name": "book.xlsx", "paragraphs": []string{"x"}})
+	resp, _ := doReq(t, http.MethodPut, ts.URL+"/api/document/save", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("xlsx save with paragraphs payload = %d, want 400", resp.StatusCode)
+	}
+	// The sheet must still be intact after the refused save.
+	_, read := doReq(t, http.MethodGet, ts.URL+"/api/document/read?name="+url.QueryEscape("book.xlsx"), cookie, nil, "")
+	if grid, _ := read["grid"].([]any); len(grid) == 0 {
+		t.Errorf("sheet was wiped by a mismatched save: %v", read)
+	}
+
+	// docx with a grid payload (no paragraphs) must be refused too.
+	if _, err := store.Write("docs/report.docx", docxTestBytes(t)); err != nil {
+		t.Fatal(err)
+	}
+	body, _ = json.Marshal(map[string]any{"name": "docs/report.docx", "grid": [][]string{{"a"}}})
+	resp, _ = doReq(t, http.MethodPut, ts.URL+"/api/document/save", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("docx save with grid payload = %d, want 400", resp.StatusCode)
+	}
 }

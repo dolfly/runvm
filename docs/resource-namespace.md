@@ -74,6 +74,6 @@ runvm://
 ## 6. 安全边界
 
 - `agent/`、`system/` 全部只读；控制台对 `user/` 之外的条目不渲染编辑入口。
-- `system/profiles` 只暴露元数据（名称、目录、字节数、最近修改、活跃会话数），**不读取** cookie / localStorage 内容；目录大小统计跳过 symlink（不跟随、不外泄）。
+- `system/profiles` 只暴露元数据（名称、目录、字节数、最近修改、活跃会话数），**不读取** cookie / localStorage 内容；目录大小统计跳过 symlink（不跟随、不外泄）。字节数带短 TTL 缓存（默认 5s，因 SQLite/WAL 原地覆写不改目录 mtime），命中缓存时附 `size_stale: true` 陈旧标识，过期后重算。
 - `resources/` 是服务端写、客户端只读：控制台与 MCP 客户端都没有写入口。
 - 路径校验沿用 `resources.Store` 的 `cleanRel` / symlink 校验，artifact store 与 user store 复用同一套安全属性。

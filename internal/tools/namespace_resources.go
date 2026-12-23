@@ -159,10 +159,12 @@ func (s *Set) profilesData() ([]map[string]any, error) {
 		if err != nil {
 			continue
 		}
+		size, stale := s.profileSize(dir)
 		out = append(out, map[string]any{
 			"name":            name,
 			"directory":       dir,
-			"size_bytes":      dirSize(dir),
+			"size_bytes":      size,
+			"size_stale":      stale,
 			"last_modified":   info.ModTime().UTC().Format(time.RFC3339),
 			"active_sessions": s.profileSessions(name),
 			"persistent":      true,
@@ -182,6 +184,49 @@ func (s *Set) profileSessions(name string) int {
 		}
 	}
 	return n
+}
+
+// profileSizeTTL bounds how long a cached profile size is served before it is
+// recomputed. Browser profiles overwrite SQLite/WAL files in place, so the
+// directory mtime does not move and cannot serve as a cheap invalidation
+// signal; a short TTL bounds how stale the byte count can be.
+const profileSizeTTL = 5 * time.Second
+
+// profileSizeCacheEntry is one cached profile byte count and the time it was
+// computed, keyed by the profile directory path.
+type profileSizeCacheEntry struct {
+	size int64
+	at   time.Time
+}
+
+// profileSize returns the byte count of dir for runvm://system/profiles,
+// serving a cached value within the TTL so repeated reads do not walk a full
+// profile tree. The bool reports whether the value is stale (served from the
+// cache, possibly lagging the live directory).
+func (s *Set) profileSize(dir string) (size int64, stale bool) {
+	return s.profileSizeAt(dir, time.Now())
+}
+
+// profileSizeAt is profileSize with an explicit clock, so tests can exercise
+// the cache-hit and invalidation paths deterministically.
+func (s *Set) profileSizeAt(dir string, now time.Time) (size int64, stale bool) {
+	s.profileSizeMu.Lock()
+	if s.profileSizes == nil {
+		s.profileSizes = make(map[string]profileSizeCacheEntry)
+	}
+	if e, ok := s.profileSizes[dir]; ok && now.Sub(e.at) < profileSizeTTL {
+		size, stale = e.size, true
+		s.profileSizeMu.Unlock()
+		return size, stale
+	}
+	s.profileSizeMu.Unlock()
+
+	size = dirSize(dir)
+
+	s.profileSizeMu.Lock()
+	s.profileSizes[dir] = profileSizeCacheEntry{size: size, at: now}
+	s.profileSizeMu.Unlock()
+	return size, false
 }
 
 // dirSize sums the regular files under dir, skipping symlinks (which may point
