@@ -34,6 +34,11 @@ test.beforeAll(async () => {
     await ctx.post("/api/upload", {
       multipart: { file: { name: "sample.zip", mimeType: "application/zip", buffer: zip }, target: "docs/sample.zip" },
     });
+    // QA-owned scratch file for the keyboard-op tests: the shared CI suite's
+    // stock specs leave notes.txt.gz etc. behind, which substring selectors
+    // would collide with; qa-notes.txt is unique to this suite and the PUT
+    // overwrites, keeping reruns idempotent.
+    await ctx.put("/api/resources/file", { data: { name: "docs/qa-notes.txt", content: "qa owned note\n" } });
   } finally {
     await ctx.dispose();
   }
@@ -63,12 +68,27 @@ function treeRow(page: Page, name: string) {
   return page.locator(".fm-tree-row", { has: page.locator(".fm-tree-name", { hasText: name }) }).first();
 }
 
-function menuLabels(page: Page) {
+async function menuLabels(page: Page) {
+  // The menu head renders before its items populate; assert the first item is
+  // up before snapshotting labels, or a slow render reads an empty menu.
+  await expect(page.locator(".fm-menu.on .fm-menu-item").first()).toBeVisible();
   return page.locator(".fm-menu.on .fm-menu-item .fm-menu-label").allTextContents();
 }
 
 function visibleMenu(page: Page) {
   return page.locator(".fm-menu.on").first();
+}
+
+// Right-click after scrolling the target into view, with a settle delay.
+// The files page closes any open context menu on scroll; Chromium delivers
+// scroll events asynchronously, so the scroll-into-view Playwright performs
+// as part of click actionability can land AFTER the menu opened and kill it
+// ~100ms later. Scrolling first and letting the event flush keeps the menu
+// alive. (Observed: menu opens with full items, then closes ~150ms on.)
+async function rightClick(page: Page, loc: ReturnType<Page["locator"]>) {
+  await loc.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(250);
+  await loc.click({ button: "right" });
 }
 
 test("qa: tree merges the four namespaces as navigation (sidebar removed)", async ({ page }) => {
@@ -86,7 +106,7 @@ test("qa: tree merges the four namespaces as navigation (sidebar removed)", asyn
 test("qa: context menu on writable dir is the full writable set with zip placeholder disabled", async ({ page }) => {
   await login(page);
   await gotoFiles(page);
-  await treeRow(page, "user").click({ button: "right" });
+  await rightClick(page, treeRow(page, "user"));
   await expect(visibleMenu(page)).toBeVisible();
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toHaveText("文件夹 · 可写");
   const labels = await menuLabels(page);
@@ -102,7 +122,7 @@ test("qa: context menu on writable dir is the full writable set with zip placeho
 test("qa: context menu on readonly namespace dir shows write ops greyed", async ({ page }) => {
   await login(page);
   await gotoFiles(page);
-  await treeRow(page, "resources").click({ button: "right" });
+  await rightClick(page, treeRow(page, "resources"));
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toHaveText("文件夹 · 只读");
   // write entries exist but disabled
   for (const label of ["新建文件夹…", "上传文件…", "删除"]) {
@@ -117,7 +137,7 @@ test("qa: context menu on system resource node is read-only shaped", async ({ pa
   await login(page);
   await gotoFiles(page);
   const statusRow = page.locator(".fm-tree-row", { has: page.locator(".fm-tree-name", { hasText: "status" }) }).first();
-  await statusRow.click({ button: "right" });
+  await rightClick(page, statusRow);
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toHaveText("系统资源 · 只读");
   const labels = await menuLabels(page);
   expect(labels).toEqual(["查看", "在调试页打开", "复制路径", "复制 runvm:// URI", "刷新"]);
@@ -129,7 +149,7 @@ test("qa: context menu on an office document offers open/preview/edit/download +
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "report.docx" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "report.docx" }));
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toHaveText("report.docx");
   const labels = await menuLabels(page);
   expect(labels).toEqual(["打开", "预览", "编辑", "下载", "重命名", "复制", "剪切", "删除", "复制路径", "复制 runvm:// URI"]);
@@ -141,7 +161,7 @@ test("qa: context menu on a plain file offers open/download + write ops", async 
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "readme.md" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "readme.md" }));
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toHaveText("readme.md");
   const labels = await menuLabels(page);
   expect(labels).toEqual(["打开", "下载", "重命名", "复制", "剪切", "删除", "复制路径", "复制 runvm:// URI"]);
@@ -151,7 +171,7 @@ test("qa: context menu on an archive offers the three extract entries + download
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "sample.zip" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "sample.zip" }));
   await expect(page.locator(".fm-menu.on .fm-menu-head")).toContainText("sample.zip");
   const labels = await menuLabels(page);
   for (const want of ["打开", "解压到当前目录", "解压到…", "解压到新文件夹", "下载", "重命名", "复制", "剪切", "删除"]) {
@@ -182,13 +202,13 @@ test("qa: F2 starts inline rename with the extension excluded from the selection
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "notes.txt" }).click();
+  await page.locator(".fm-item", { hasText: "qa-notes.txt" }).click();
   await page.keyboard.press("F2");
   const input = page.locator(".fm-rename-input");
   await expect(input).toBeVisible();
-  await expect(input).toHaveValue("notes.txt");
+  await expect(input).toHaveValue("qa-notes.txt");
   const sel = await input.evaluate((el: HTMLInputElement) => ({ start: el.selectionStart, end: el.selectionEnd }));
-  expect(sel).toEqual({ start: 0, end: "notes".length }); // 选中文件名不选扩展名
+  expect(sel).toEqual({ start: 0, end: "qa-notes".length }); // 选中文件名不选扩展名
   await page.keyboard.press("Escape");
 });
 
@@ -211,34 +231,34 @@ test("qa: Ctrl+C / Ctrl+V duplicates a file with a unique (n) name", async ({ pa
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "notes.txt" }).click();
+  await page.locator(".fm-item", { hasText: "qa-notes.txt" }).click();
   await page.keyboard.press("Control+c");
   await page.keyboard.press("Control+v");
-  await expect(page.locator(".fm-item", { hasText: "notes (1).txt" })).toHaveCount(1);
+  await expect(page.locator(".fm-item", { hasText: "qa-notes (1).txt" })).toHaveCount(1);
   // cleanup: select the copy and delete it (also exercises multi-step ops)
-  await page.locator(".fm-item", { hasText: "notes (1).txt" }).click();
+  await page.locator(".fm-item", { hasText: "qa-notes (1).txt" }).click();
   await page.keyboard.press("Delete");
   await page.locator(".dialog button", { hasText: "删除" }).click();
-  await expect(page.locator(".fm-item", { hasText: "notes (1).txt" })).toHaveCount(0);
+  await expect(page.locator(".fm-item", { hasText: "qa-notes (1).txt" })).toHaveCount(0);
 });
 
 test("qa: Ctrl+X / Ctrl+V moves a file between directories", async ({ page }) => {
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "notes.txt" }).click();
+  await page.locator(".fm-item", { hasText: "qa-notes.txt" }).click();
   await page.keyboard.press("Control+x");
   // go back to user root and paste → lands at root
   await page.locator(".fm-crumb-seg", { hasText: "user" }).click();
   await page.keyboard.press("Control+v");
-  await expect(page.locator(".fm-item", { hasText: "notes.txt" })).toHaveCount(1);
+  await expect(page.locator(".fm-item", { hasText: "qa-notes.txt" })).toHaveCount(1);
   // move it back to keep the fixture stable for later tests
-  await page.locator(".fm-item", { hasText: "notes.txt" }).click();
+  await page.locator(".fm-item", { hasText: "qa-notes.txt" }).click();
   await page.keyboard.press("Control+x");
   await page.locator(".fm-item", { hasText: "docs" }).click();
   await expect(page.locator(".fm-crumb")).toContainText("docs");
   await page.keyboard.press("Control+v");
-  await expect(page.locator(".fm-item", { hasText: "notes.txt" })).toHaveCount(1);
+  await expect(page.locator(".fm-item", { hasText: "qa-notes.txt" })).toHaveCount(1);
 });
 
 test("qa: Ctrl+A selects all entries; / focuses the search box; Enter opens a file", async ({ page }) => {
@@ -321,7 +341,7 @@ test("qa: docx preview renders paragraphs via the merged preview chain", async (
   await login(page);
   await gotoFiles(page);
   await openDocs(page);
-  await page.locator(".fm-item", { hasText: "report.docx" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "report.docx" }));
   await page.locator(".fm-menu.on .fm-menu-item", { hasText: "预览" }).click();
   const box = page.locator(".doc-preview");
   await expect(box).toBeVisible();
@@ -334,7 +354,7 @@ test("qa: docx edit chain — menu 编辑 opens the wired editor and save persis
   await gotoFiles(page);
   await openDocs(page);
   // B1 transformed: 编辑 is enabled and wired to the DO-726 editor (no fake entry).
-  await page.locator(".fm-item", { hasText: "report.docx" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "report.docx" }));
   await page.locator(".fm-menu.on .fm-menu-item", { hasText: "编辑" }).click();
   const ta = page.locator("textarea.files-editor");
   await expect(ta).toBeVisible();
@@ -345,7 +365,7 @@ test("qa: docx edit chain — menu 编辑 opens the wired editor and save persis
   await expect(page.locator(".toast", { hasText: "已保存" })).toBeVisible();
   // editor exits back to the list; re-open to confirm persistence
   await expect(ta).toHaveCount(0);
-  await page.locator(".fm-item", { hasText: "report.docx" }).click({ button: "right" });
+  await rightClick(page, page.locator(".fm-item", { hasText: "report.docx" }));
   await page.locator(".fm-menu.on .fm-menu-item", { hasText: "编辑" }).click();
   await expect(page.locator("textarea.files-editor")).toHaveValue("第一段文字-UI修改\n第二段文字");
   // restore original content so the suite is idempotent
