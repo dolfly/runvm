@@ -38,7 +38,7 @@ test("top navigation renders and deep links work", async ({ page }) => {
 
   await page.goto("/debug");
   await expect(page.locator(".debug-layout")).toBeVisible();
-  await expect(page.locator(".debug-conn .pill")).toHaveText("只读");
+  await expect(page.locator(".debug-conn .pill")).toHaveText("写操作需确认");
 
   await page.goto("/flags");
   await expect(page.locator(".flags-body table")).toBeVisible();
@@ -366,12 +366,13 @@ test("debug page merges the tool catalog into a three-column flow", async ({ pag
   await login(page);
   await page.goto("/debug");
 
-  // column 1 groups tools into callable / read-only and exposes a search box
+  // column 1 groups tools into read-only / write (state-changing) and exposes
+  // a search box; every tool is clickable now
   await expect(page.locator(".dbg-search input")).toBeVisible();
-  await expect(page.locator(".dbg-group", { hasText: "可调用" })).toBeVisible();
   await expect(page.locator(".dbg-group", { hasText: "只读" })).toBeVisible();
+  await expect(page.locator(".dbg-group", { hasText: "写 / 状态变更" })).toBeVisible();
 
-  // default: the first callable tool is selected and described in column 2
+  // default: the first read-only tool is selected and described in column 2
   const selected = page.locator(".dbg-tool-list .dbg-row.selected .mono").first();
   await expect(selected).toBeVisible();
   await expect(page.locator(".dbg-desc-name")).toHaveText((await selected.textContent())!.trim());
@@ -381,7 +382,7 @@ test("debug page merges the tool catalog into a three-column flow", async ({ pag
   await expect(page.locator(".dbg-tool-list .dbg-row", { hasText: "runvm_status" })).toBeVisible();
   await expect(page.locator(".dbg-tool-list .dbg-row", { hasText: "h5_console" })).toHaveCount(0);
 
-  // select the callable tool and run it end-to-end in column 3
+  // select the read-only tool and run it end-to-end in column 3
   await page.locator(".dbg-tool-list .dbg-row", { hasText: "runvm_status" }).first().click();
   await page.locator(".dbg-sendbar .btn.primary").click();
   // runvm_status answers with a text content block rendered in the result pane

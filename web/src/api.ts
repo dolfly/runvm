@@ -260,6 +260,7 @@ export interface ToolInfo {
   description: string;
   inputSchema: any;
   callable?: boolean;
+  mutating?: boolean;
 }
 
 // base64 (with possible padding) → Uint8Array

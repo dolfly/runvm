@@ -248,14 +248,13 @@ func TestConsoleRejectsTraversalAndOversize(t *testing.T) {
 	}
 }
 
-func TestDebugPageIsReadOnly(t *testing.T) {
+func TestDebugPageConfirmation(t *testing.T) {
 	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
 	cookie := login(t, ts.URL, "admin", "p")
 
-	// The write tools and the state-changing tools have no call entry, including
-	// runvm_close_all (added after the console first landed) and webbrain / the
-	// Android hook (added after stage 4). Each must be refused with -32602
-	// (invalid params), not merely "some error".
+	// Without confirm=true every state-changing tool is refused with a message
+	// that names the confirm flag. The refusal happens before the handler runs,
+	// so the heavy open tools are included here but never boot a backend.
 	for _, name := range []string{"runvm_write", "runvm_upload", "h5_open", "android_open", "h5_eval", "runvm_close_all", "webbrain", "android_hook"} {
 		req, _ := json.Marshal(map[string]any{
 			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -268,17 +267,40 @@ func TestDebugPageIsReadOnly(t *testing.T) {
 		response := out["response"].(map[string]any)
 		errObj, _ := response["error"].(map[string]any)
 		if errObj == nil {
-			t.Errorf("tools/call %s should be refused by the debug page", name)
+			t.Errorf("tools/call %s without confirm should be refused", name)
 			continue
 		}
 		if code, _ := errObj["code"].(float64); int(code) != mcp.CodeInvalidParams {
 			t.Errorf("tools/call %s error code = %v, want %d (-32602)", name, code, mcp.CodeInvalidParams)
 		}
+		if msg, _ := errObj["message"].(string); !strings.Contains(msg, "confirm") {
+			t.Errorf("tools/call %s error message = %q, want it to mention confirm", name, msg)
+		}
 	}
 
-	// A read-only tool still works.
+	// With confirm=true the gate admits the call. Use only tools that fail
+	// fast with empty arguments (no backend boot), so the test stays a unit
+	// test: the server then answers with a tool-level isError result, never
+	// the debug page's own refusal.
+	for _, name := range []string{"runvm_write", "runvm_upload", "runvm_close_all", "android_hook", "android_java_stub", "h5_close", "ios_close"} {
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+			"confirm": true,
+			"params":  map[string]any{"name": name, "arguments": map[string]any{}},
+		})
+		resp, out := doReq(t, http.MethodPost, ts.URL+"/api/debug", cookie, bytes.NewReader(req), "application/json")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("debug proxy status = %d", resp.StatusCode)
+		}
+		response := out["response"].(map[string]any)
+		if response["error"] != nil {
+			t.Errorf("tools/call %s with confirm should pass the gate: %v", name, response["error"])
+		}
+	}
+
+	// A read-only tool needs no confirm.
 	req, _ := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": "runvm_status", "arguments": map[string]any{}},
 	})
 	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/debug", cookie, bytes.NewReader(req), "application/json")
@@ -287,14 +309,14 @@ func TestDebugPageIsReadOnly(t *testing.T) {
 	}
 	response := out["response"].(map[string]any)
 	if response["error"] != nil {
-		t.Fatalf("runvm_status should succeed on the debug page: %v", response["error"])
+		t.Fatalf("runvm_status should succeed without confirm: %v", response["error"])
 	}
 	if response["result"] == nil {
 		t.Fatal("runvm_status returned no result")
 	}
 
 	// An unknown method is refused too.
-	req, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "resources/templates/list"})
+	req, _ = json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 4, "method": "resources/templates/list"})
 	_, out = doReq(t, http.MethodPost, ts.URL+"/api/debug", cookie, bytes.NewReader(req), "application/json")
 	response = out["response"].(map[string]any)
 	if response["error"] == nil {
@@ -311,25 +333,41 @@ func TestDebugCatalogAndSchemaLint(t *testing.T) {
 	if len(toolsList) != 24 {
 		t.Fatalf("tools = %d, want 24", len(toolsList))
 	}
-	seenCloseAll := false
+	// Every tool is callable now; `mutating` is derived from the tool's policy
+	// declaration (non-zero Action or Axis). The split is stable: the 16
+	// state-changing tools need confirmation, the 8 read-only ones do not.
+	readOnly := map[string]bool{
+		"runvm_status":       true,
+		"ios_symbols":        true,
+		"ios_imports":        true,
+		"android_symbols":    true,
+		"android_java_stubs": true,
+		"h5_console":         true,
+		"h5_screenshot":      true,
+		"h5_pdf":             true,
+	}
+	mutatingCount, readOnlyCount := 0, 0
 	for _, item := range toolsList {
 		entry := item.(map[string]any)
 		name := entry["name"].(string)
-		callable := entry["callable"].(bool)
-		if name == "runvm_close_all" {
-			seenCloseAll = true
+		if entry["callable"] != true {
+			t.Errorf("tool %s callable = %v, want true", name, entry["callable"])
 		}
-		// The catalog's callable flag must match the allow-list exactly: an
-		// allow-listed tool is callable, everything else is read-only.
-		if callable != debugCallableTools[name] {
-			t.Errorf("tool %s callable = %v, want %v", name, callable, debugCallableTools[name])
+		mutating, _ := entry["mutating"].(bool)
+		if readOnly[name] {
+			readOnlyCount++
+			if mutating {
+				t.Errorf("tool %s mutating = true, want false (read-only)", name)
+			}
+		} else {
+			mutatingCount++
+			if !mutating {
+				t.Errorf("tool %s mutating = false, want true (state-changing)", name)
+			}
 		}
 	}
-	if !seenCloseAll {
-		t.Error("runvm_close_all missing from the debug catalog")
-	}
-	if debugCallableTools["runvm_close_all"] {
-		t.Error("runvm_close_all must not be in the debug allow-list")
+	if mutatingCount != 16 || readOnlyCount != 8 {
+		t.Errorf("tools split = %d mutating / %d read-only, want 16/8", mutatingCount, readOnlyCount)
 	}
 	if kinds := catalog["resource_kinds"].([]any); len(kinds) != 5 {
 		t.Fatalf("resource_kinds = %d, want 5", len(kinds))

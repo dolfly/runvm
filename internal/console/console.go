@@ -1,12 +1,15 @@
 // Package console serves the runvm HTTP control panel: a single-page console
-// behind session-cookie login, plus the read-only MCP debug page.
+// behind session-cookie login, plus the MCP debug page.
 //
 // The console is an HTTP-side addition and never replaces the MCP transport.
 // Its debug page dispatches against the in-process MCP server (not the /mcp
-// HTTP endpoint), and the debug page is deliberately read-only: the write tools
-// and the state-changing tools are listed but have no call entry. The console's
-// own state-changing surface is the edit/upload/flags UI and the session-close
-// endpoint; everything else changes runvm state only through the MCP transport.
+// HTTP endpoint). Every tool has a call entry, but a state-changing tool
+// (write/upload/open/close/hook/stub/eval/call) must carry an explicit
+// confirm=true before the proxy forwards it: the frontend shows a confirm
+// dialog and sends the flag, and the backend refuses a missing flag, so a
+// direct API caller cannot fire a write tool by accident. The console's own
+// state-changing surface is the edit/upload/flags UI and the session-close
+// endpoint; everything else changes runvm state through the MCP transport.
 package console
 
 import (
@@ -1048,22 +1051,9 @@ func writeDocErr(w http.ResponseWriter, err error) {
 
 // --- debug page ------------------------------------------------------------
 
-// debugCallableTools is the allow-list of tools the debug page may call: the
-// read-only, information-gathering ones. Everything else — the two write tools,
-// every open/close/hook/stub/eval/action tool, and runvm_close_all — is listed
-// in the catalog but has no call entry. An allow-list is deliberate: a deny-
-// list silently grants every future tool a call entry, so adding a tool later
-// could open a state-changing hole without touching this file.
-var debugCallableTools = map[string]bool{
-	"runvm_status":       true,
-	"ios_symbols":        true,
-	"ios_imports":        true,
-	"android_symbols":    true,
-	"android_java_stubs": true,
-	"h5_console":         true,
-}
-
-// debugMethods are the JSON-RPC methods the read-only debug page may send.
+// debugMethods are the JSON-RPC methods the debug page may send. Every tool
+// is now callable; the gate is per-call: a state-changing tool needs an
+// explicit confirm=true (see checkDebug).
 var debugMethods = map[string]bool{
 	"initialize":     true,
 	"ping":           true,
@@ -1097,7 +1087,8 @@ func (h *Handler) handleDebugCatalog(w http.ResponseWriter, r *http.Request) {
 			"name":        t.Name,
 			"description": t.Description,
 			"inputSchema": t.InputSchema,
-			"callable":    debugCallableTools[t.Name],
+			"callable":    true,
+			"mutating":    t.Mutates(),
 		})
 	}
 
@@ -1222,7 +1213,10 @@ func (h *Handler) handleDebug(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req mcp.Request
+	var req struct {
+		mcp.Request
+		Confirm bool `json:"confirm"`
+	}
 	if err := json.Unmarshal(raw, &req); err != nil {
 		writeDebug(w, raw, &mcp.Response{
 			JSONRPC: mcp.JSONRPCVersion,
@@ -1230,20 +1224,21 @@ func (h *Handler) handleDebug(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if rerr := h.checkDebug(&req); rerr != nil {
+	if rerr := h.checkDebug(&req.Request, req.Confirm); rerr != nil {
 		writeDebug(w, raw, &mcp.Response{JSONRPC: mcp.JSONRPCVersion, ID: req.ID, Error: rerr})
 		return
 	}
 	writeDebug(w, raw, h.server.Call(r.Context(), raw))
 }
 
-// checkDebug enforces the read-only contract: only the safe methods are
-// accepted, and tools/call refuses the write and state-changing tools.
-func (h *Handler) checkDebug(req *mcp.Request) *mcp.RPCError {
+// checkDebug enforces the methods the debug page may send and the
+// confirmation a state-changing tools/call must carry. Unknown tools pass
+// through so the server answers with its own "unknown tool" error.
+func (h *Handler) checkDebug(req *mcp.Request, confirmed bool) *mcp.RPCError {
 	if !debugMethods[req.Method] {
 		return &mcp.RPCError{
 			Code:    mcp.CodeMethodNotFound,
-			Message: fmt.Sprintf("debug page is read-only: method %q is not allowed", req.Method),
+			Message: fmt.Sprintf("debug page: method %q is not allowed", req.Method),
 		}
 	}
 	if req.Method != "tools/call" {
@@ -1255,10 +1250,10 @@ func (h *Handler) checkDebug(req *mcp.Request) *mcp.RPCError {
 	if err := json.Unmarshal(req.Params, &p); err != nil {
 		return &mcp.RPCError{Code: mcp.CodeInvalidParams, Message: "tools/call params: " + err.Error()}
 	}
-	if !debugCallableTools[p.Name] {
+	if t := h.server.Tool(p.Name); t != nil && t.Mutates() && !confirmed {
 		return &mcp.RPCError{
 			Code:    mcp.CodeInvalidParams,
-			Message: fmt.Sprintf("debug page is read-only: tool %q has no call entry here", p.Name),
+			Message: fmt.Sprintf("tool %q changes runvm state: set confirm=true to call it", p.Name),
 		}
 	}
 	return nil

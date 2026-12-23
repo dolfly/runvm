@@ -45,6 +45,16 @@ type Tool struct {
 	PolicyContext func(args json.RawMessage) policy.CallContext
 }
 
+// Mutates reports whether calling the tool changes runvm state: writes,
+// uploads, session open/close, code execution, hooks/stubs. It is derived
+// from the tool's own policy declaration — a non-zero Action or Axis is
+// state-changing, the zero Meta is a safe, read-only tool — so the console
+// debug page and the approval gate classify a tool identically, and a future
+// tool is classified by what it declares rather than by editing a list.
+func (t *Tool) Mutates() bool {
+	return t.Policy.Action != policy.ActionNone || t.Policy.Axes != 0
+}
+
 // Server is a tool-only MCP server over a stream pair.
 type Server struct {
 	name    string
@@ -99,6 +109,12 @@ func (s *Server) Tools() []*Tool {
 		out = append(out, s.tools[n])
 	}
 	return out
+}
+
+// Tool returns the registered tool with the given name, or nil when there is
+// no such tool. The console debug page uses it to gate state-changing calls.
+func (s *Server) Tool(name string) *Tool {
+	return s.tools[name]
 }
 
 // SetCallObserver installs a hook run after each tools/call completes. It is
