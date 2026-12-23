@@ -19,7 +19,7 @@ async function login(page: Page) {
   }
 }
 
-interface QACatalogTool { name: string; description: string; callable: boolean; inputSchema?: any }
+interface QACatalogTool { name: string; description: string; callable: boolean; mutating?: boolean; inputSchema?: any }
 
 async function fetchCatalog(page: Page): Promise<{ tools: QACatalogTool[]; resources: any[]; prompts: any[] }> {
   return page.evaluate(async () => {
@@ -29,15 +29,15 @@ async function fetchCatalog(page: Page): Promise<{ tools: QACatalogTool[]; resou
   });
 }
 
-async function debugCall(page: Page, method: string, params: unknown): Promise<any> {
-  return page.evaluate(async ({ method, params }) => {
+async function debugCall(page: Page, method: string, params: unknown, confirm = false): Promise<any> {
+  return page.evaluate(async ({ method, params, confirm }) => {
     const r = await fetch("/api/debug", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params, ...(confirm ? { confirm: true } : {}) }),
     });
     return { status: r.status, body: await r.json() };
-  }, { method, params });
+  }, { method, params, confirm });
 }
 
 test("qa: tool list grouping and counts match the wire catalog exactly", async ({ page }) => {
@@ -46,20 +46,20 @@ test("qa: tool list grouping and counts match the wire catalog exactly", async (
   await expect(page.locator(".dbg-tool-list .dbg-row").first()).toBeVisible();
 
   const catalog = await fetchCatalog(page);
-  const wantCallable = catalog.tools.filter((t) => t.callable);
-  const wantReadonly = catalog.tools.filter((t) => !t.callable);
+  const wantReadonly = catalog.tools.filter((t) => !t.mutating);
+  const wantWrite = catalog.tools.filter((t) => t.mutating);
 
   // group headers carry counts; compare against the API, not the page
-  await expect(page.locator(".dbg-group", { hasText: "可调用" })).toHaveText(new RegExp(`\\(${wantCallable.length}\\)`));
   await expect(page.locator(".dbg-group", { hasText: "只读" })).toHaveText(new RegExp(`\\(${wantReadonly.length}\\)`));
+  await expect(page.locator(".dbg-group", { hasText: "写 / 状态变更" })).toHaveText(new RegExp(`\\(${wantWrite.length}\\)`));
 
-  // every callable tool appears before every read-only tool (group order)
+  // every read-only tool appears before every write tool (group order)
   const rows = await page.locator(".dbg-tool-list .dbg-row .mono").allTextContents();
   const listed = rows.map((s) => s.trim()).filter((s) => catalog.tools.some((t) => t.name === s));
   expect(listed.length).toBe(catalog.tools.length);
-  const firstReadonlyIdx = listed.findIndex((n) => wantReadonly.some((t) => t.name === n));
-  const lastCallableIdx = listed.map((n, i) => (wantCallable.some((t) => t.name === n) ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
-  expect(firstReadonlyIdx).toBeGreaterThan(lastCallableIdx);
+  const firstWriteIdx = listed.findIndex((n) => wantWrite.some((t) => t.name === n));
+  const lastReadonlyIdx = listed.map((n, i) => (wantReadonly.some((t) => t.name === n) ? i : -1)).reduce((a, b) => Math.max(a, b), -1);
+  expect(firstWriteIdx).toBeGreaterThan(lastReadonlyIdx);
 });
 
 test("qa: default selection is the first callable tool in catalog order", async ({ page }) => {
@@ -77,39 +77,34 @@ test("qa: default selection is the first callable tool in catalog order", async 
   await expect(page.locator(".dbg-sendbar .btn.primary")).toBeVisible();
 });
 
-test("qa: ?tool= deep link preselects callable, falls back for read-only or unknown", async ({ page }) => {
+test("qa: ?tool= deep link preselects any tool, falls back for unknown", async ({ page }) => {
   await login(page);
   const catalog = await fetchCatalog(page);
   const firstCallable = catalog.tools.find((t) => t.callable)!;
-  const someCallable = catalog.tools.filter((t) => t.callable).pop()!;
-  const someReadonly = catalog.tools.find((t) => !t.callable)!;
+  const someReadonly = catalog.tools.find((t) => !t.mutating)!;
 
-  // callable deep link preselects that tool
-  await page.goto(`/debug?tool=${encodeURIComponent(someCallable.name)}`);
-  await expect(page.locator(".dbg-desc-name")).toHaveText(someCallable.name);
-
-  // read-only deep link must NOT select it — falls back to first callable
+  // a read-only tool deep link now preselects it (DO-728: read-only tools are
+  // selectable too, so their description shows in column 2)
   await page.goto(`/debug?tool=${encodeURIComponent(someReadonly.name)}`);
-  await expect(page.locator(".dbg-desc-name")).toHaveText(firstCallable.name);
-  await expect(page.locator(".dbg-tool-list .dbg-row.selected .mono").first()).toHaveText(firstCallable.name);
+  await expect(page.locator(".dbg-desc-name")).toHaveText(someReadonly.name);
 
   // unknown tool name falls back to first callable, page still functional
   await page.goto("/debug?tool=qa_no_such_tool");
   await expect(page.locator(".dbg-desc-name")).toHaveText(firstCallable.name);
 });
 
-test("qa: read-only tool rows are inert — clicking never changes the selection", async ({ page }) => {
+test("qa: clicking any tool — including a read-only one — fills column 2", async ({ page }) => {
   await login(page);
+  const catalog = await fetchCatalog(page);
+  const someReadonly = catalog.tools.find((t) => !t.mutating)!;
+
   await page.goto("/debug");
-  const before = await page.locator(".dbg-tool-list .dbg-row.selected .mono").first().textContent();
+  await page.locator(".dbg-tool-list .dbg-row", { hasText: someReadonly.name }).first().click();
 
-  const readonlyRow = page.locator(".dbg-tool-list .dbg-row.disabled").first();
-  await expect(readonlyRow).toBeVisible();
-  await readonlyRow.click({ force: true });
-
-  // selection, description column and method line all unchanged
-  await expect(page.locator(".dbg-tool-list .dbg-row.selected .mono").first()).toHaveText(before!.trim());
-  await expect(page.locator(".dbg-desc-name")).toHaveText(before!.trim());
+  // selection moves to the read-only tool and column 2 describes it
+  await expect(page.locator(".dbg-tool-list .dbg-row.selected .mono").first()).toHaveText(someReadonly.name);
+  await expect(page.locator(".dbg-desc-name")).toHaveText(someReadonly.name);
+  await expect(page.locator(".dbg-desc-text")).toContainText(someReadonly.description.slice(0, 20));
   await expect(page.locator(".dbg-win .dbg-field .mono").first()).toHaveText("tools/call");
 });
 
@@ -133,19 +128,28 @@ test("qa: search matches description text and shows an empty state on no hit", a
   await expect(page.locator(".dbg-tool-list .dbg-row").first()).toBeVisible();
 });
 
-test("qa: protocol-level read-only call is rejected, callable call succeeds", async ({ page }) => {
+test("qa: state-changing call needs confirm; read-only call succeeds", async ({ page }) => {
   await login(page);
   await page.goto("/debug");
   const catalog = await fetchCatalog(page);
-  const readonlyTool = catalog.tools.find((t) => !t.callable)!;
-  const callableTool = catalog.tools.find((t) => t.callable && Object.keys(t.inputSchema?.properties || {}).length === 0)!;
+  // pick a state-changing tool that fails fast with empty arguments (the open
+  // tools boot a backend, so exclude them from the protocol-level probe)
+  const openTools = ["h5_open", "android_open", "ios_open"];
+  const writeTool = catalog.tools.find((t) => t.mutating && !openTools.includes(t.name))!;
+  const readOnlyTool = catalog.tools.find((t) => !t.mutating)!;
 
-  // the whitelist must not regress: a read-only tool is refused at the API
-  const denied = await debugCall(page, "tools/call", { name: readonlyTool.name, arguments: {} });
-  expect(JSON.stringify(denied.body)).toMatch(/not callable|readonly|read-only|forbidden|denied|not allowed/i);
+  // a write tool without confirm is refused with the confirm message
+  const denied = await debugCall(page, "tools/call", { name: writeTool.name, arguments: {} });
+  expect(denied.status).toBe(200);
+  expect(JSON.stringify(denied.body)).toMatch(/confirm/i);
 
-  // control: a callable no-arg tool goes through
-  const ok = await debugCall(page, "tools/call", { name: callableTool.name, arguments: {} });
+  // the same write tool with confirm=true passes the gate
+  const admitted = await debugCall(page, "tools/call", { name: writeTool.name, arguments: {} }, true);
+  expect(admitted.status).toBe(200);
+  expect(admitted.body.response?.error).toBeUndefined();
+
+  // a read-only tool needs no confirm
+  const ok = await debugCall(page, "tools/call", { name: readOnlyTool.name, arguments: {} });
   expect(ok.status).toBe(200);
   expect(ok.body.response?.error).toBeUndefined();
   expect(ok.body.response?.result).toBeTruthy();

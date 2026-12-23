@@ -1,7 +1,7 @@
 import { el, clear } from "../dom";
 import { api, ToolInfo, blobURL, b64ToBytes } from "../api";
 import { t } from "../i18n";
-import { jsonTree, codeBlock, pill, errorState, emptyState } from "../ui";
+import { jsonTree, codeBlock, pill, errorState, emptyState, confirmDialog } from "../ui";
 import { fmtMs, fmtBytes } from "../format";
 
 const METHODS = ["initialize", "ping", "tools/list", "tools/call", "resources/list", "resources/read", "prompts/list", "prompts/get"];
@@ -12,6 +12,7 @@ interface HistoryEntry {
   time: string;
   ok: boolean;
   resp: unknown;
+  write: boolean;
 }
 
 interface ResourceInfo {
@@ -46,7 +47,7 @@ export function renderDebug(): HTMLElement {
   conn.appendChild(connCaps);
   conn.appendChild(el("span", { class: "mute" }, t("debug.no_progress")));
   conn.appendChild(el("span", { class: "spacer" }));
-  conn.appendChild(pill("ok", t("state.readonly")));
+  conn.appendChild(pill("warn", t("debug.confirm_badge")));
   root.appendChild(conn);
 
   const body = el("div", { class: "debug-body" });
@@ -159,7 +160,9 @@ export function renderDebug(): HTMLElement {
       applyConnInfo((catalog.initialize || {}) as ConnectionInfo);
       if (!tool) {
         const qsTool = new URLSearchParams(window.location.search).get("tool");
-        const target = qsTool ? tools.find((x) => x.name === qsTool && x.callable) : undefined;
+        const target = qsTool ? tools.find((x) => x.name === qsTool) : undefined;
+        // Every tool is callable now; the first one (runvm_status) is the
+        // safe read-only default.
         const firstCallable = tools.find((x) => x.callable);
         const picked = target || firstCallable;
         if (picked) {
@@ -201,30 +204,36 @@ export function renderDebug(): HTMLElement {
     clear(toolList);
     const q = query.trim().toLowerCase();
     const hits = tools.filter((tt) => tt.name.toLowerCase().includes(q) || tt.description.toLowerCase().includes(q));
-    const callable = hits.filter((x) => x.callable);
-    const notCallable = hits.filter((x) => !x.callable);
+    const readonlyTools = hits.filter((x) => !x.mutating);
+    const writeTools = hits.filter((x) => x.mutating);
     if (!hits.length) {
       toolList.appendChild(emptyState("▦", t("empty.search.title"), t("empty.search.desc")));
       return;
     }
-    if (callable.length) {
-      toolList.appendChild(groupTitle(`${t("debug.callable")} (${callable.length})`));
-      for (const tt of callable) {
-        const row = el("div", { class: "dbg-row" + (method === "tools/call" && tool === tt.name ? " selected" : "") },
-          el("span", { class: "mono" }, tt.name));
-        row.addEventListener("click", () => selectTool(tt.name));
-        toolList.appendChild(row);
+    if (readonlyTools.length) {
+      toolList.appendChild(groupTitle(`${t("debug.readonly_group")} (${readonlyTools.length})`));
+      for (const tt of readonlyTools) {
+        toolList.appendChild(toolRow(tt));
       }
     }
-    if (notCallable.length) {
-      toolList.appendChild(groupTitle(`${t("debug.readonly_group")} (${notCallable.length})`));
-      for (const tt of notCallable) {
-        const row = el("div", { class: "dbg-row disabled", title: t("debug.not_callable_hint") },
-          el("span", { class: "mono" }, tt.name),
-          pill("outline", t("debug.readonly_page")));
-        toolList.appendChild(row);
+    if (writeTools.length) {
+      toolList.appendChild(groupTitle(`${t("debug.write_group")} (${writeTools.length})`));
+      for (const tt of writeTools) {
+        toolList.appendChild(toolRow(tt));
       }
     }
+  }
+
+  // toolRow renders one clickable row in column 1. Every tool — read-only or
+  // state-changing — selects it and fills column 2 with its description and
+  // schema (the old build made the read-only rows inert, so their description
+  // never appeared). The group header separates read-only from write; column 2
+  // repeats the distinction as a pill.
+  function toolRow(tt: ToolInfo): HTMLElement {
+    const row = el("div", { class: "dbg-row" + (method === "tools/call" && tool === tt.name ? " selected" : "") },
+      el("span", { class: "mono" }, tt.name));
+    row.addEventListener("click", () => selectTool(tt.name));
+    return row;
   }
 
   function renderMore() {
@@ -275,6 +284,7 @@ export function renderDebug(): HTMLElement {
       const row = el("div", { class: "dbg-row hist" },
         el("span", { class: "mono" }, h.time),
         el("span", { class: "mono" }, h.method),
+        h.write ? pill("warn", t("debug.write_short"), { mono: true }) : pill("outline", t("debug.read_short"), { mono: true }),
         el("span", { class: `dot ${h.ok ? "ok" : "danger"}` }));
       row.addEventListener("click", () => {
         method = h.method;
@@ -331,7 +341,7 @@ export function renderDebug(): HTMLElement {
     const head = el("div", { class: "dbg-desc-head" });
     head.appendChild(el("div", { class: "dbg-desc-title" },
       el("span", { class: "dbg-desc-name mono" }, tt.name),
-      pill(tt.callable ? "ok" : "outline", tt.callable ? t("debug.callable") : t("state.readonly"), { mono: true })));
+      pill(tt.mutating ? "warn" : "ok", tt.mutating ? t("debug.write_group") : t("state.readonly"), { mono: true })));
     head.appendChild(el("div", { class: "dbg-desc-uri mono" }, "runvm://agent/tools"));
     mid.appendChild(head);
 
@@ -377,7 +387,7 @@ export function renderDebug(): HTMLElement {
 
     if (isCall) {
       const toolSel = el("select", { class: "select" });
-      for (const tt of tools.filter((x) => x.callable)) {
+      for (const tt of tools) {
         const o = el("option", { value: tt.name }, tt.name) as HTMLOptionElement;
         if (tt.name === tool) o.selected = true;
         toolSel.appendChild(o);
@@ -477,6 +487,23 @@ export function renderDebug(): HTMLElement {
     return { name: tool, arguments: { ...toolArgs } };
   }
 
+  // isWriteCall reports whether the about-to-send call changes runvm state,
+  // which the debug page gates behind a confirm dialog (and the backend behind
+  // confirm=true).
+  function isWriteCall(params: unknown): boolean {
+    if (method !== "tools/call") return false;
+    const name = (params as any)?.name;
+    return !!tools.find((x) => x.name === name)?.mutating;
+  }
+
+  function writeConfirmBody(name: string, params: unknown): HTMLElement {
+    const box = el("div", { class: "dbg-confirm" });
+    box.appendChild(el("div", { class: "mute" }, t("debug.confirm_body")));
+    box.appendChild(el("div", { class: "mono" }, name));
+    box.appendChild(codeBlock(JSON.stringify(params, null, 2)));
+    return box;
+  }
+
   async function send() {
     if (sendBtn.disabled) return;
     if (method === "tools/call" && !formMode) {
@@ -486,10 +513,20 @@ export function renderDebug(): HTMLElement {
       }
     }
     const params = collectParams();
+    const write = isWriteCall(params);
+    if (write) {
+      const name = (params as any)?.name ?? tool ?? "";
+      const ok = await confirmDialog(
+        t("debug.confirm_title"),
+        writeConfirmBody(name, params),
+        { confirmText: t("debug.confirm_btn"), danger: true },
+      );
+      if (!ok) return;
+    }
     const started = performance.now();
     sendBtn.disabled = true;
     try {
-      const resp = await api.debug({ jsonrpc: "2.0", id: 1, method, params });
+      const resp = await api.debug({ jsonrpc: "2.0", id: 1, method, params, ...(write ? { confirm: true } : {}) });
       const ms = performance.now() - started;
       elapsed.textContent = fmtMs(ms);
       lastResp = resp as { request: unknown; response: unknown };
@@ -500,6 +537,7 @@ export function renderDebug(): HTMLElement {
         time: new Date().toISOString().slice(11, 19),
         ok: !rerr,
         resp: resp,
+        write,
       });
       if (history.length > 20) history.pop();
       renderMore();

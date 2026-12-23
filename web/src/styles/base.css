@@ -428,6 +428,8 @@ button { font: inherit; }
 .dbg-row.disabled { color: var(--c-subtle); cursor: not-allowed; }
 .dbg-row.disabled .pill { margin-left: auto; }
 .dbg-row.hist { gap: var(--s-2); font-size: var(--fs-mono-sm); }
+.dbg-confirm { display: flex; flex-direction: column; gap: var(--s-2); margin-bottom: var(--s-2); }
+.dbg-confirm .codeblock { margin: 0; }
 .dbg-mid-title { font: 500 var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--c-mute); margin-bottom: var(--s-2); }
 .dbg-field { margin-bottom: var(--s-3); }
 .dbg-label { display: block; font: 400 var(--fs-meta)/var(--lh-meta) var(--font-ui); color: var(--c-mute); margin-bottom: 4px; }
