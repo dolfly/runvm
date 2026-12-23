@@ -324,6 +324,50 @@ func TestDebugPageConfirmation(t *testing.T) {
 	}
 }
 
+func TestDebugInvalidJSON(t *testing.T) {
+	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "p")
+
+	// An invalid JSON body must still produce a well-formed JSON-RPC error
+	// response (HTTP 200), not an empty body. Regression for DO-723.
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/debug", cookie, bytes.NewReader([]byte("{not json")), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("invalid JSON debug proxy status = %d, want 200", resp.StatusCode)
+	}
+	response, ok := out["response"].(map[string]any)
+	if !ok {
+		t.Fatalf("response missing or not an object: %#v", out)
+	}
+	errObj, _ := response["error"].(map[string]any)
+	if errObj == nil {
+		t.Fatalf("invalid JSON should yield a JSON-RPC error, got %#v", response)
+	}
+	if code, _ := errObj["code"].(float64); int(code) != mcp.CodeParseError {
+		t.Errorf("error code = %v, want %d (-32700)", errObj["code"], mcp.CodeParseError)
+	}
+	if msg, _ := errObj["message"].(string); msg == "" {
+		t.Error("error message should not be empty")
+	}
+	// The raw body is echoed as a string (not a json.RawMessage), keeping the
+	// whole response serializable.
+	if _, ok := out["request"].(string); !ok {
+		t.Errorf("request field should echo the raw body as a string, got %T", out["request"])
+	}
+}
+
+func TestWriteJSONEncodeError(t *testing.T) {
+	// writeJSON must not swallow a serialization failure: it answers 500 and
+	// never commits a status header followed by a half-written body.
+	rec := httptest.NewRecorder()
+	writeJSON(rec, http.StatusOK, map[string]any{"bad": make(chan int)})
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("encode failure status = %d, want 500", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "" && !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("encode failure should not claim a JSON content type, got %q", ct)
+	}
+}
+
 func TestDebugCatalogAndSchemaLint(t *testing.T) {
 	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
 	cookie := login(t, ts.URL, "admin", "p")

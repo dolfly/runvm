@@ -1206,7 +1206,9 @@ func (h *Handler) handleDebug(w http.ResponseWriter, r *http.Request) {
 	}
 	raw := json.RawMessage(body)
 	if !json.Valid(raw) {
-		writeDebug(w, raw, &mcp.Response{
+		// Echo the raw bytes as a string, not as json.RawMessage: a RawMessage
+		// holding invalid JSON makes the whole debug response unencodable.
+		writeDebug(w, string(raw), &mcp.Response{
 			JSONRPC: mcp.JSONRPCVersion,
 			Error:   &mcp.RPCError{Code: mcp.CodeParseError, Message: "invalid JSON"},
 		})
@@ -1259,7 +1261,7 @@ func (h *Handler) checkDebug(req *mcp.Request, confirmed bool) *mcp.RPCError {
 	return nil
 }
 
-func writeDebug(w http.ResponseWriter, req json.RawMessage, resp *mcp.Response) {
+func writeDebug(w http.ResponseWriter, req any, resp *mcp.Response) {
 	writeJSON(w, http.StatusOK, map[string]any{"request": req, "response": resp})
 }
 
@@ -1301,7 +1303,14 @@ func normalize(v any) (map[string]any, error) {
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
+	// Marshal to a buffer first so a serialization failure never commits a
+	// status header and then leaves a half-written (or empty) body behind.
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, "encode response: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_, _ = w.Write(b)
 }
