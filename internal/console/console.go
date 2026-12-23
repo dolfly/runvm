@@ -28,6 +28,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dolfly/runvm/internal/document"
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/resources"
@@ -240,6 +241,12 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleArchiveRead(w, r)
 	case r.URL.Path == "/api/archive/extract" && r.Method == http.MethodPost:
 		h.handleArchiveExtract(w, r)
+	case r.URL.Path == "/api/document/preview" && r.Method == http.MethodGet:
+		h.handleDocumentPreview(w, r)
+	case r.URL.Path == "/api/document/read" && r.Method == http.MethodGet:
+		h.handleDocumentRead(w, r)
+	case r.URL.Path == "/api/document/save" && r.Method == http.MethodPut:
+		h.handleDocumentSave(w, r)
 	case r.URL.Path == "/api/debug/catalog" && r.Method == http.MethodGet:
 		h.handleDebugCatalog(w, r)
 	case r.URL.Path == "/api/debug/lint" && r.Method == http.MethodGet:
@@ -798,6 +805,157 @@ func (h *Handler) limit() int64 {
 		return m
 	}
 	return resources.DefaultMaxSize
+}
+
+// --- document preview / edit ----------------------------------------------
+
+// handleDocumentPreview converts a docx/xlsx/pptx in the user store to an HTML
+// fragment for the file browser's preview column. pdf is not converted here:
+// the frontend embeds the raw bytes in the browser's own PDF viewer.
+func (h *Handler) handleDocumentPreview(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	kind, ok := document.KindFromName(name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	data, err := h.store.Read(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	html, err := document.Preview(kind, data)
+	if err != nil {
+		writeDocErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"kind": string(kind), "html": html})
+}
+
+// handleDocumentRead returns the editable payload for a docx (paragraphs) or
+// xlsx (cell grid). pptx and pdf are read-only and answered with 400.
+func (h *Handler) handleDocumentRead(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	name := r.URL.Query().Get("name")
+	kind, ok := document.KindFromName(name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	if !kind.Editable() {
+		http.Error(w, string(kind)+" is read-only", http.StatusBadRequest)
+		return
+	}
+	data, err := h.store.Read(name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	out := map[string]any{"kind": string(kind)}
+	switch kind {
+	case document.KindDocx:
+		paras, err := document.DocxParagraphs(data)
+		if err != nil {
+			writeDocErr(w, err)
+			return
+		}
+		out["paragraphs"] = paras
+	case document.KindXlsx:
+		grid, err := document.XlsxGrid(data)
+		if err != nil {
+			writeDocErr(w, err)
+			return
+		}
+		out["grid"] = grid
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// handleDocumentSave applies a lightweight edit to a docx (paragraph text) or
+// xlsx (cell grid) and writes the rewritten package back through the store.
+// The kind is derived from the filename, not trusted from the client.
+func (h *Handler) handleDocumentSave(w http.ResponseWriter, r *http.Request) {
+	if h.store == nil {
+		http.Error(w, "resource store is not configured; set RUNVM_RESOURCES_DIR and restart", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Name       string     `json:"name"`
+		Paragraphs []string   `json:"paragraphs"`
+		Grid       [][]string `json:"grid"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, h.limit()+1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	kind, ok := document.KindFromName(req.Name)
+	if !ok {
+		http.Error(w, "unsupported document kind", http.StatusBadRequest)
+		return
+	}
+	if !kind.Editable() {
+		http.Error(w, string(kind)+" is read-only", http.StatusBadRequest)
+		return
+	}
+	// The edit payload must match the kind derived from the filename: a docx
+	// save must carry paragraphs, an xlsx save must carry a grid. Otherwise a
+	// mismatched body (e.g. {paragraphs} against an .xlsx) would silently wipe
+	// the sheet.
+	switch kind {
+	case document.KindDocx:
+		if req.Paragraphs == nil {
+			http.Error(w, "missing paragraphs for docx", http.StatusBadRequest)
+			return
+		}
+	case document.KindXlsx:
+		if req.Grid == nil {
+			http.Error(w, "missing grid for xlsx", http.StatusBadRequest)
+			return
+		}
+	}
+	original, err := h.store.Read(req.Name)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var rewritten []byte
+	switch kind {
+	case document.KindDocx:
+		rewritten, err = document.DocxWriteParagraphs(original, req.Paragraphs)
+	case document.KindXlsx:
+		rewritten, err = document.XlsxWriteGrid(original, req.Grid)
+	}
+	if err != nil {
+		writeDocErr(w, err)
+		return
+	}
+	meta, err := h.store.Write(req.Name, rewritten)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, resources.ErrTooLarge) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		http.Error(w, err.Error(), status)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
+// writeDocErr maps a document package error to an HTTP status: oversized
+// documents are 413, everything else is a 400 with the message in the body.
+func writeDocErr(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	if errors.Is(err, document.ErrTooLarge) {
+		status = http.StatusRequestEntityTooLarge
+	}
+	http.Error(w, err.Error(), status)
 }
 
 // --- debug page ------------------------------------------------------------

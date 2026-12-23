@@ -81,6 +81,15 @@ export const api = {
   archiveExtract(name: string, dest: string): Promise<{ extracted: number }> {
     return req("POST", "/api/archive/extract", { name, dest });
   },
+  documentPreview(name: string): Promise<{ kind: string; html: string }> {
+    return req("GET", `/api/document/preview?name=${encodeURIComponent(name)}`);
+  },
+  documentRead(name: string): Promise<DocumentPayload> {
+    return req("GET", `/api/document/read?name=${encodeURIComponent(name)}`);
+  },
+  documentSave(name: string, payload: { paragraphs?: string[]; grid?: string[][] }): Promise<any> {
+    return req("PUT", "/api/document/save", { name, ...payload });
+  },
   debugCatalog(): Promise<any> {
     return req("GET", "/api/debug/catalog");
   },
@@ -123,6 +132,14 @@ export interface ArchiveEntry {
   name: string;
   size: number;
   dir?: boolean;
+}
+
+// DocumentPayload is the editable payload for a docx (paragraphs) or xlsx
+// (grid) returned by /api/document/read.
+export interface DocumentPayload {
+  kind: string;
+  paragraphs?: string[];
+  grid?: string[][];
 }
 
 // NamespaceEntry is one top-level group in the resource browser tree: a file

@@ -204,6 +204,7 @@
   "files.extracted_n": "{n} file(s) extracted",
   "files.dir_type": "directory",
   "files.pick_entry": "Pick an entry to view",
+  "files.doc_empty": "This document has no text content",
   "search.group_tools": "Tools",
   "search.group_screenshots": "Screenshots",
   "search.group_files": "Files",
