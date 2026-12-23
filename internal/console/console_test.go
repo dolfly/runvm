@@ -547,6 +547,85 @@ func TestFlagsEndpoint(t *testing.T) {
 	}
 }
 
+func TestResourceOpsEndpoints(t *testing.T) {
+	ts, _, store := newConsole(t, "admin", "p", resources.DefaultMaxSize)
+	cookie := login(t, ts.URL, "admin", "p")
+
+	if _, err := store.Write("a.txt", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Mkdir("dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Write("dir/inner.txt", []byte("inner")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rename a file.
+	body, _ := json.Marshal(map[string]string{"name": "a.txt", "dest": "b.txt"})
+	resp, out := doReq(t, http.MethodPost, ts.URL+"/api/resources/rename", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("rename = %d: %v", resp.StatusCode, out)
+	}
+	if data, err := store.Read("b.txt"); err != nil || string(data) != "hello" {
+		t.Fatalf("after rename Read(b.txt) = %q, %v", data, err)
+	}
+
+	// Copy a directory tree.
+	body, _ = json.Marshal(map[string]string{"name": "dir", "dest": "copied"})
+	resp, out = doReq(t, http.MethodPost, ts.URL+"/api/resources/copy", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("copy = %d: %v", resp.StatusCode, out)
+	}
+	if data, err := store.Read("copied/inner.txt"); err != nil || string(data) != "inner" {
+		t.Fatalf("after copy Read(copied/inner.txt) = %q, %v", data, err)
+	}
+
+	// Move (cut/paste) is the rename primitive.
+	body, _ = json.Marshal(map[string]string{"name": "copied", "dest": "moved"})
+	resp, out = doReq(t, http.MethodPost, ts.URL+"/api/resources/move", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("move = %d: %v", resp.StatusCode, out)
+	}
+	if data, err := store.Read("moved/inner.txt"); err != nil || string(data) != "inner" {
+		t.Fatalf("after move Read(moved/inner.txt) = %q, %v", data, err)
+	}
+
+	// Delete a directory.
+	body, _ = json.Marshal(map[string]string{"name": "moved"})
+	resp, out = doReq(t, http.MethodPost, ts.URL+"/api/resources/delete", cookie, bytes.NewReader(body), "application/json")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete = %d: %v", resp.StatusCode, out)
+	}
+	if _, err := store.Read("moved/inner.txt"); err == nil {
+		t.Error("Read after delete = nil error, want error")
+	}
+
+	// Traversal is refused on every write path.
+	for _, tc := range []struct {
+		endpoint string
+		body     map[string]string
+	}{
+		{"/api/resources/rename", map[string]string{"name": "b.txt", "dest": "../evil"}},
+		{"/api/resources/copy", map[string]string{"name": "b.txt", "dest": "../evil"}},
+		{"/api/resources/delete", map[string]string{"name": "../evil"}},
+		{"/api/resources/delete", map[string]string{"name": "."}},
+		{"/api/resources/rename", map[string]string{"name": ".", "dest": "moved"}},
+		{"/api/resources/copy", map[string]string{"name": ".", "dest": "x"}},
+	} {
+		body, _ = json.Marshal(tc.body)
+		resp, _ = doReq(t, http.MethodPost, ts.URL+tc.endpoint, cookie, bytes.NewReader(body), "application/json")
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("POST %s %v = %d, want 400", tc.endpoint, tc.body, resp.StatusCode)
+		}
+	}
+
+	// The store root must survive the rejected root-delete.
+	if _, err := store.Read("b.txt"); err != nil {
+		t.Fatalf("b.txt missing after rejected root ops: %v", err)
+	}
+}
+
 func TestSPADeepLinksServeShell(t *testing.T) {
 	ts, _, _ := newConsole(t, "admin", "p", resources.DefaultMaxSize)
 

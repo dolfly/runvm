@@ -35,7 +35,7 @@ test("qa: json tree toggles at the deepest level and around the root", async ({ 
     });
   });
   await page.goto("/resources/files");
-  await page.locator(".files-list-body tr", { hasText: "deep.json" }).click();
+  await page.locator(".fm-item", { hasText: "deep.json" }).click();
   await expect(page.locator(".json-tree")).toBeVisible();
 
   // defaultDepth=2 and the root object is depth 0: l1's container is depth 1
@@ -77,20 +77,20 @@ test("qa: icon view deep link renders grid and search filters icons", async ({ p
   await login(page);
   // Deep link straight into icon view — no toggle click involved.
   await page.goto("/resources/files?path=user&view=icons");
-  await expect(page.locator(".files-icons")).toBeVisible();
+  await expect(page.locator(".fm-icons")).toBeVisible();
   // Reload keeps the icon view (state lives in the URL).
   await page.reload();
-  await expect(page.locator(".files-icons")).toBeVisible();
+  await expect(page.locator(".fm-icons")).toBeVisible();
 
   // Search filters the icon grid too, not just the table. Search scope is
   // the current directory's direct children, so enter docs/ first.
-  await page.locator(".files-icons .file-icon-name", { hasText: "docs" }).click();
-  await expect(page.locator(".files-icons")).toBeVisible();
-  await page.locator(".files-list-pane .editor-bar .search input").fill("e2e.json");
-  await expect(page.locator(".files-icons .file-icon-name")).toHaveCount(1);
-  await expect(page.locator(".files-icons .file-icon-name").first()).toHaveText("e2e.json");
-  await page.locator(".files-list-pane .editor-bar .search input").fill("no-such-file-zz");
-  await expect(page.locator(".files-icons")).toHaveCount(0);
+  await page.locator(".fm-icons .fm-icon-name", { hasText: "docs" }).click();
+  await expect(page.locator(".fm-icons")).toBeVisible();
+  await page.locator(".fm-search").fill("e2e.json");
+  await expect(page.locator(".fm-icons .fm-icon-name")).toHaveCount(1);
+  await expect(page.locator(".fm-icons .fm-icon-name").first()).toHaveText("e2e.json");
+  await page.locator(".fm-search").fill("no-such-file-zz");
+  await expect(page.locator(".fm-icons")).toHaveCount(0);
 });
 
 test("qa: zip archive two-column preview, member read, extract (UI)", async ({ page }) => {
@@ -104,7 +104,7 @@ test("qa: zip archive two-column preview, member read, extract (UI)", async ({ p
   }, ZIP_B64);
 
   await page.goto("/resources/files");
-  await page.locator(".files-list-body tr", { hasText: "pack.zip" }).click();
+  await page.locator(".fm-item", { hasText: "pack.zip" }).click();
   await expect(page.locator(".archive-split")).toBeVisible();
 
   // Left column: member summary (name/size/type), including the dir entry.
@@ -119,25 +119,26 @@ test("qa: zip archive two-column preview, member read, extract (UI)", async ({ p
   await expect(page.locator(".archive-view .prose")).toContainText("zip md title");
 
   // Extract into the current directory via the UI button.
-  await page.locator(".files-view-pane .editor-bar button", { hasText: "解压到当前目录" }).click();
+  await page.locator(".fm-view-head button", { hasText: "解压到当前目录" }).click();
   await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
-  await expect(page.locator(".files-list-body")).toContainText("docs");
-  await expect(page.locator(".files-list-body")).toContainText("top.md");
+  await expect(page.locator(".fm-list-body")).toContainText("docs");
+  await expect(page.locator(".fm-list-body")).toContainText("top.md");
 });
 
 test("qa: mkdir inside a subdirectory lands in that subdirectory", async ({ page }) => {
   await login(page);
   await page.goto("/resources/files");
   // enter the pre-seeded docs/ dir, then create a nested folder there
-  await page.locator(".files-list-body tr", { hasText: "docs" }).click();
-  await page.locator(".files-list-pane .editor-bar button", { hasText: "新建文件夹" }).click();
+  await page.locator(".fm-item", { hasText: "docs" }).click();
+  await page.locator(".fm-toolbar button", { hasText: "新建" }).click();
+  await page.locator(".fm-menu-item", { hasText: "新建文件夹" }).click();
   await page.locator(".dialog input").fill("sub/nested");
   await page.locator(".dialog button", { hasText: "创建" }).click();
   await expect(page.locator(".toast.ok")).toBeVisible({ timeout: 10000 });
-  await expect(page.locator(".files-list-body")).toContainText("sub");
+  await expect(page.locator(".fm-list-body")).toContainText("sub");
   // it must be docs/sub, not root-level sub
-  await page.locator(".files-list-pane .editor-bar button[title='..']").click();
-  await expect(page.locator(".files-list-body")).not.toContainText("sub");
+  await page.locator(".fm-nav[title='..']").click();
+  await expect(page.locator(".fm-list-body")).not.toContainText("sub");
 });
 
 test("qa: empty folder is visible in the tree panel, not just the list", async ({ page }) => {
@@ -150,9 +151,9 @@ test("qa: empty folder is visible in the tree panel, not just the list", async (
     });
   });
   await page.goto("/resources/files");
-  const tree = page.locator(".file-tree");
+  const tree = page.locator(".fm-tree-body");
   await expect(tree).toContainText("emptydir");
-  // expand the tree node: the empty inner dir must show too
-  await tree.locator("text=emptydir").first().click();
+  // The empty inner directory shows in the tree too (the tree starts
+  // expanded, so no extra click is needed).
   await expect(tree).toContainText("inner");
 });
