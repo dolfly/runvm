@@ -47,6 +47,14 @@ jobs:
     # truth the Go driver loads into the page — so any drift between the rule
     # table, the fixtures and the implementation fails the gate. No npm
     # install: the runner uses Node built-ins only.
+    #
+    # DO-745 extends the DO-494 gate with three checks:
+    #   1. golden snapshot (the run must reproduce contract/webbrain/golden/
+    #      golden.json; drift requires an explicit --update-golden "<reason>");
+    #   2. corrupted samples (contract/webbrain/corrupted/ — each must FAIL);
+    #   3. profile equivalence (both the Node and Go profiles must have run the
+    #      same fixtures + corrupted set + golden).
+    # The Go twin runs under the `build` job's `go test ./...`.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -55,8 +63,17 @@ jobs:
         with:
           node-version: 22
 
-      - name: webbrain actionability contract
-        run: node scripts/contract_actionability.js
+      - name: webbrain actionability contract (fixtures + golden snapshot)
+        run: |
+          time node scripts/contract_actionability.js
+
+      - name: corrupted samples must fail the gate
+        run: |
+          time node scripts/contract_corrupted.js
+
+      - name: profile equivalence gate
+        run: |
+          time node scripts/contract_equivalence.js --self-check
 
   web:
     # The frontend ships as committed build output (no Node at Go build time),

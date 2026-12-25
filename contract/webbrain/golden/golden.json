@@ -1,0 +1,166 @@
+{
+  "version": 1,
+  "results": {
+    "click-actionable": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "occluded-by-overlay": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "occluded"
+    },
+    "occluded-by-fixed-bottom-bar": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "occluded"
+    },
+    "display-none": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "visibility-hidden": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "zero-size": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "opacity-zero": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "out-of-viewport-scroll-first": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "out_of_viewport"
+    },
+    "out-of-viewport-unscrollable": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "out_of_viewport"
+    },
+    "stale-epoch": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "stale_epoch"
+    },
+    "type-offscreen-ok": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "type-hidden-input-ok": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "check-hidden-checkbox-ok": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "click-by-text-normalized-match": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "click-by-text-mismatch": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_found"
+    },
+    "text-normalize-fullwidth": {
+      "kind": "text_match",
+      "match": true
+    },
+    "text-normalize-whitespace": {
+      "kind": "text_match",
+      "match": true
+    },
+    "text-normalize-prefix": {
+      "kind": "text_match",
+      "match": true
+    },
+    "qa-detached-click": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "qa-detached-type": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "qa-visibility-collapse": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "qa-scroll-offscreen-ok": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "qa-check-offscreen-ok": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "qa-stale-epoch-type": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "stale_epoch"
+    },
+    "qa-rule-order-stale-beats-not-actionable": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "stale_epoch"
+    },
+    "qa-rule-order-occluded-beats-viewport": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "occluded"
+    },
+    "qa-opacity-zero-number": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "not_actionable"
+    },
+    "qa-out-of-viewport-unscrollable-immediate": {
+      "kind": "actionability",
+      "actionable": false,
+      "code": "out_of_viewport"
+    },
+    "qa-click-by-text-empty-needle-ignored": {
+      "kind": "actionability",
+      "actionable": true,
+      "code": null
+    },
+    "qa-text-normalize-fullwidth-digits": {
+      "kind": "text_match",
+      "match": true
+    },
+    "qa-text-normalize-empty-needle": {
+      "kind": "text_match",
+      "match": false
+    },
+    "qa-text-normalize-prefix-miss": {
+      "kind": "text_match",
+      "match": false
+    }
+  },
+  "skipped": {},
+  "summary": {
+    "total": 32,
+    "passed": 32,
+    "skipped": 0,
+    "failed": 0
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "id": "corrupted-occluded-click-target",
+  "corruption": "a click target covered by an overlay is declared actionable — the engine answers occluded, so the fixture's expectation contradicts it and the gate must fail",
+  "kind": "actionability",
+  "action": "click",
+  "ref": "ref-btn",
+  "elements": {
+    "ref-btn": {
+      "tag": "button",
+      "rect": { "x": 0, "y": 0, "width": 200, "height": 60 },
+      "display": "block",
+      "visibility": "visible",
+      "opacity": "1",
+      "connected": true,
+      "inViewport": true,
+      "occluded": true,
+      "occludedBy": { "tag": "div", "text": "modal backdrop", "kind": "overlay" },
+      "scrollable": true,
+      "scrolled": false,
+      "epoch": 2,
+      "currentEpoch": 2
+    }
+  },
+  "expect": { "actionable": true, "code": null }
+}
