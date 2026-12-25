@@ -1,0 +1,24 @@
+{
+  "id": "corrupted-ref-nonexistent-element",
+  "corruption": "the action's ref points to an element that is not declared in the fixture's element map — a structurally unresolvable reference the gate must reject",
+  "kind": "actionability",
+  "action": "click",
+  "ref": "ref-missing",
+  "elements": {
+    "ref-present": {
+      "tag": "button",
+      "rect": { "x": 10, "y": 10, "width": 100, "height": 30 },
+      "display": "block",
+      "visibility": "visible",
+      "opacity": "1",
+      "connected": true,
+      "inViewport": true,
+      "occluded": false,
+      "scrollable": true,
+      "scrolled": false,
+      "epoch": 1,
+      "currentEpoch": 1
+    }
+  },
+  "expect": { "actionable": true, "code": null }
+}

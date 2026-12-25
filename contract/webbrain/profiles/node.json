@@ -1,0 +1,9 @@
+{
+  "profile": "node",
+  "implementation": "assets/h5/webbrain/actionability.js via scripts/contract_actionability.js (Node)",
+  "fixtures_sha256": "91c04b1b59eb4e8338705f4673e88ac3840cbc82f57749b0761538bec34560c4",
+  "corrupted_sha256": "8f0a0cc86a463cbc7899bf07a7493a781222567ebfa1ef03621b8824121e5f2f",
+  "golden_sha256": "b84ad5c0efdbabe2d454f15dd87776ef09bf00fb3126b1c9bbd58012f5e8614d",
+  "run_at": "2026-12-25T00:59:38.435Z",
+  "duration_ms": 7
+}

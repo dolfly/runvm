@@ -1,0 +1,24 @@
+{
+  "id": "corrupted-action-element-type-mismatch",
+  "corruption": "action 'check' targets a div, which cannot be checked — an action/element-type mismatch the gate must reject",
+  "kind": "actionability",
+  "action": "check",
+  "ref": "ref-div",
+  "elements": {
+    "ref-div": {
+      "tag": "div",
+      "rect": { "x": 10, "y": 10, "width": 100, "height": 30 },
+      "display": "block",
+      "visibility": "visible",
+      "opacity": "1",
+      "connected": true,
+      "inViewport": true,
+      "occluded": false,
+      "scrollable": true,
+      "scrolled": false,
+      "epoch": 1,
+      "currentEpoch": 1
+    }
+  },
+  "expect": { "actionable": true, "code": null }
+}
