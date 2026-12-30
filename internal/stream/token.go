@@ -91,19 +91,22 @@ func (s *TokenStore) Consume(value, viewer string) error {
 		s.mu.Unlock()
 		s.record(viewer, target, "rejected", ErrTokenRevoked.Error())
 		return ErrTokenRevoked
+	case st.consumed:
+		// A reload by the already-bound viewer is not a new use. The token TTL
+		// bounds time-to-first-use only; once a viewer is bound, that viewer
+		// stays bound (the viewer cookie carries its own, longer, TTL).
+		if st.viewer == viewer {
+			s.mu.Unlock()
+			return nil
+		}
+		s.mu.Unlock()
+		s.record(viewer, target, "rejected", ErrTokenUsed.Error())
+		return ErrTokenUsed
 	case s.now().After(st.expires):
 		delete(s.tokens, value)
 		s.mu.Unlock()
 		s.record(viewer, target, "rejected", ErrTokenExpired.Error())
 		return ErrTokenExpired
-	case st.consumed:
-		if st.viewer == viewer {
-			s.mu.Unlock()
-			return nil // a reload by the already-bound viewer is not a new use
-		}
-		s.mu.Unlock()
-		s.record(viewer, target, "rejected", ErrTokenUsed.Error())
-		return ErrTokenUsed
 	}
 	st.consumed = true
 	st.viewer = viewer
@@ -134,22 +137,21 @@ func (s *TokenStore) Authorize(value, viewer string) error {
 	return nil
 }
 
-// Revoke invalidates a token immediately; returns whether it existed.
+// Revoke invalidates a token immediately; returns whether it existed and was
+// still live. Re-revoking an already-revoked token returns false and does not
+// duplicate the audit entry.
 func (s *TokenStore) Revoke(value, who string) bool {
 	s.mu.Lock()
 	st, ok := s.tokens[value]
-	if ok && !st.revoked {
-		st.revoked = true
+	if !ok || st.revoked {
+		s.mu.Unlock()
+		return false
 	}
-	target := ""
-	if st != nil {
-		target = st.target
-	}
+	st.revoked = true
+	target := st.target
 	s.mu.Unlock()
-	if ok {
-		s.record(who, target, "revoked", "")
-	}
-	return ok
+	s.record(who, target, "revoked", "")
+	return true
 }
 
 // Target reports the target bound to a token, when known.
@@ -177,6 +179,23 @@ func (s *TokenStore) Purge() int {
 		}
 	}
 	return n
+}
+
+// ExpiredUnconsumed returns the values of tokens whose TTL elapsed without a
+// first use. The hub reaper uses it to reclaim the streams those tokens never
+// got to serve; a token that expired unconsumed can never be consumed (Consume
+// rejects expired tokens), so closing its stream is safe.
+func (s *TokenStore) ExpiredUnconsumed() []string {
+	now := s.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for v, st := range s.tokens {
+		if !st.consumed && !st.revoked && now.After(st.expires) {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // Len reports the number of live (not purged) tokens.

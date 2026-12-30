@@ -20,6 +20,9 @@ type Hub struct {
 
 	mu      sync.Mutex
 	streams map[string]*Stream
+
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // NewHub builds a hub with defaults applied for any zero Config field.
@@ -36,13 +39,16 @@ func NewHub(cfg Config, audit *Audit, factory SourceFactory) *Hub {
 	if cfg.FPS <= 0 {
 		cfg.FPS = 15
 	}
-	return &Hub{
+	h := &Hub{
 		cfg:     cfg,
 		tokens:  NewTokenStore(cfg.TokenTTL, audit),
 		audit:   audit,
 		factory: factory,
 		streams: map[string]*Stream{},
+		done:    make(chan struct{}),
 	}
+	go h.reapLoop()
+	return h
 }
 
 // Create opens a frame source for target, mints a one-time token and registers
@@ -104,6 +110,7 @@ func (h *Hub) Revoke(token, who string) bool {
 // Close closes every stream and the audit sink. It is the process shutdown
 // path; after it the hub serves nothing.
 func (h *Hub) Close() {
+	h.closeOnce.Do(func() { close(h.done) })
 	h.mu.Lock()
 	streams := make([]*Stream, 0, len(h.streams))
 	for _, s := range h.streams {
@@ -117,6 +124,42 @@ func (h *Hub) Close() {
 	if h.audit != nil {
 		_ = h.audit.Close()
 	}
+}
+
+// reapLoop periodically reclaims streams whose token expired without a first
+// use. Without it an expired token that no one ever opens leaks its encoder
+// and frame source until process shutdown.
+func (h *Hub) reapLoop() {
+	interval := h.cfg.TokenTTL / 2
+	if interval < time.Second {
+		interval = time.Second
+	}
+	if interval > time.Minute {
+		interval = time.Minute
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-h.done:
+			return
+		case <-t.C:
+			h.reapExpired()
+		}
+	}
+}
+
+func (h *Hub) reapExpired() {
+	for _, v := range h.tokens.ExpiredUnconsumed() {
+		h.mu.Lock()
+		s := h.streams[v]
+		delete(h.streams, v)
+		h.mu.Unlock()
+		if s != nil {
+			s.Close()
+		}
+	}
+	h.tokens.Purge()
 }
 
 // Audit returns the current audit ring, oldest first.

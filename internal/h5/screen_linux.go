@@ -31,6 +31,22 @@ func captureSupported(own bool, display string) error {
 }
 
 func capturePNG(display string, _ uint32) ([]byte, error) {
+	img, err := captureFrame(display, 0)
+	if err != nil {
+		return nil, err
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		return nil, fmt.Errorf("screenshot: encode png: %w", err)
+	}
+	return pngBuf.Bytes(), nil
+}
+
+// captureFrame grabs the whole X root window and returns it as a decoded
+// image, without the PNG encode the screenshot path needs. The live-view send
+// loop consumes frames continuously, so skipping PNG encode (here) and decode
+// (in the source) is the difference between meeting the frame budget and not.
+func captureFrame(display string, _ uint32) (image.Image, error) {
 	xwd, err := exec.LookPath("xwd")
 	if err != nil {
 		return nil, fmt.Errorf("screenshot: xwd not found (apt install x11-apps)")
@@ -64,16 +80,7 @@ func capturePNG(display string, _ uint32) ([]byte, error) {
 	if readErr != nil {
 		return nil, fmt.Errorf("screenshot: xwd stdout: %v", readErr)
 	}
-
-	img, err := decodeXWD(out)
-	if err != nil {
-		return nil, err
-	}
-	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, img); err != nil {
-		return nil, fmt.Errorf("screenshot: encode png: %w", err)
-	}
-	return pngBuf.Bytes(), nil
+	return decodeXWD(out)
 }
 
 // xwdHeader mirrors the 25 big-endian uint32 fields XWD puts before the pixel

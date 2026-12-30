@@ -31,6 +31,17 @@ func RunHost(target string, env map[string]string, ephemeral bool) int {
 	}
 	target = resolveTarget(target)
 
+	// window decides whether the view lives in a real, mapped window or an
+	// offscreen one. A real window is the only thing that paints to the X
+	// root, which is what the capture path (xwd -root) reads back; glaze's
+	// Hidden offscreen view renders off the X root and grabs as pure black
+	// (DO-807 F2). On a display this process owns — a private Xvfb nobody is
+	// looking at — mapping a real window is safe and is what makes headless
+	// live view show pixels. Keep it offscreen only when drawing on an
+	// inherited, shared display (own == false), where presenting a window
+	// would intrude on somebody else's desktop.
+	window := visible || own
+
 	var (
 		wmu sync.Mutex
 		enc = json.NewEncoder(os.Stdout)
@@ -60,7 +71,7 @@ func RunHost(target string, env map[string]string, ephemeral bool) int {
 	frame, err := webframe.New(webframe.Options{
 		Env:       env,
 		Ephemeral: ephemeral,
-		Window:    visible,
+		Window:    window,
 		Width:     width,
 		Height:    height,
 		Console: func(level, text string) {

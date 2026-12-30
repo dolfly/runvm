@@ -241,6 +241,9 @@ func (s *Stream) sendLoop(codec Codec) {
 		}
 		data, _, err := s.enc.Encode(frame)
 		if err != nil {
+			if errors.Is(err, errEncoderClosed) {
+				return // stream is being torn down; not a fault
+			}
 			s.auditRecord("error", err.Error())
 			return
 		}
