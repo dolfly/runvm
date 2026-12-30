@@ -49,6 +49,14 @@ type Session struct {
 	shotAt  time.Time
 	pdfDoc  []byte
 
+	// snapMu guards the cached answer to "can the host rasterize itself".
+	// On Linux/Windows the first snapshot probe returns unsupported; caching
+	// that keeps a continuous capture from paying a protocol round-trip per
+	// frame just to learn "no" again.
+	snapMu      sync.Mutex
+	snapChecked bool
+	snapOK      bool
+
 	mu      sync.Mutex
 	wmu     sync.Mutex // serializes writes to stdin: one line per JSON message
 	evalMu  sync.Mutex // one evaluation at a time: statement order is part of the API
@@ -465,6 +473,24 @@ func (s *Session) snapshot() ([]byte, error) {
 	return r.png, nil
 }
 
+// snapshotCached is snapshot() with the unsupported answer memoised. The first
+// call probes the host; when it reports errSnapshotUnsupported, every later
+// call returns that immediately instead of repeating the round-trip.
+func (s *Session) snapshotCached() ([]byte, error) {
+	s.snapMu.Lock()
+	checked, ok := s.snapChecked, s.snapOK
+	s.snapMu.Unlock()
+	if checked && !ok {
+		return nil, errSnapshotUnsupported
+	}
+	png, err := s.snapshot()
+	s.snapMu.Lock()
+	s.snapChecked = true
+	s.snapOK = err == nil
+	s.snapMu.Unlock()
+	return png, err
+}
+
 // printPDF asks the page host to print itself. macOS is the only backend that
 // implements it; everywhere else this returns errPrintUnsupported and the
 // caller rasterizes instead.
@@ -516,6 +542,37 @@ func (s *Session) Screenshot() ([]byte, error) {
 		pid = uint32(s.cmd.Process.Pid)
 	}
 	return capturePNG(display, pid)
+}
+
+// CaptureFrame grabs one frame as a decoded image for live streaming. It is
+// Screenshot() minus the rAF double-wait and 120ms settle — those guarantee a
+// single screenshot never comes back blank, but a continuous stream wants the
+// fastest honest capture — and, unlike Screenshot, it does not require the
+// page to be visible: only that the host owns its display, so a headless
+// session on its private Xvfb can be captured too. It also skips the PNG
+// round-trip (capture → encode → decode) the screenshot path needs, so the
+// stream source can convert pixels straight to I420.
+func (s *Session) CaptureFrame() (image.Image, error) {
+	// Native first: on macOS the page rasterizes itself, so no window and no
+	// display ownership are needed.
+	if png, err := s.snapshotCached(); err == nil {
+		img, _, derr := image.Decode(bytes.NewReader(png))
+		return img, derr
+	} else if !errors.Is(err, errSnapshotUnsupported) {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	display, own := s.display, s.own
+	s.mu.Unlock()
+	if err := captureSupported(own, display); err != nil {
+		return nil, fmt.Errorf("h5_capture: %w", err)
+	}
+	var pid uint32
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = uint32(s.cmd.Process.Pid)
+	}
+	return captureFrame(display, pid)
 }
 
 // SetLastScreenshot remembers the most recent capture, so it can be read back

@@ -20,6 +20,22 @@ import (
 // content. The window is ours (the host created it), so no desktop capture and
 // no permissions are involved.
 func capturePNG(_ string, pid uint32) ([]byte, error) {
+	img, err := captureFrame("", pid)
+	if err != nil {
+		return nil, err
+	}
+	var buf []byte
+	w := &sliceWriter{&buf}
+	if err := png.Encode(w, img); err != nil {
+		return nil, fmt.Errorf("screenshot: encode png: %w", err)
+	}
+	return buf, nil
+}
+
+// captureFrame grabs the page window and returns it as a decoded image,
+// skipping the PNG encode the screenshot path needs; the live-view send loop
+// consumes frames continuously.
+func captureFrame(_ string, pid uint32) (image.Image, error) {
 	// The window may still be mapping right after the page reports ready;
 	// give it a moment instead of failing on a race we can absorb.
 	var (
@@ -36,16 +52,7 @@ func capturePNG(_ string, pid uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	img, err := printWindow(hwnd)
-	if err != nil {
-		return nil, err
-	}
-	var buf []byte
-	w := &sliceWriter{&buf}
-	if err := png.Encode(w, img); err != nil {
-		return nil, fmt.Errorf("screenshot: encode png: %w", err)
-	}
-	return buf, nil
+	return printWindow(hwnd)
 }
 
 // captureSupported: Windows needs no display ownership, only a window.

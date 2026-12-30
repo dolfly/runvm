@@ -47,15 +47,16 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # WebKitGTK (the engine), Xvfb + xauth (webframe boots its own display when
 # there is none), mesa (software GL under Xvfb), x11-apps for xwd — which is how
-# h5_screenshot reads the virtual screen — and fonts, because a page with CJK
-# text renders as boxes without them.
+# h5_screenshot reads the virtual screen — fonts, because a page with CJK text
+# renders as boxes without them, and libvpx7 for the live-view VP8 encoder
+# (loaded at runtime through purego, see docs/live-view.md §4).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         libwebkit2gtk-4.1-0 libjavascriptcoregtk-4.1-0 \
         xvfb xauth x11-apps \
         libgl1-mesa-dri libglx-mesa0 \
         fonts-dejavu-core fonts-noto-cjk \
-        libunicorn2 \
+        libunicorn2 libvpx7 \
     && rm -rf /var/lib/apt/lists/*
 
 # Not every suite ships libunicorn2; golem only needs the shared object, and the

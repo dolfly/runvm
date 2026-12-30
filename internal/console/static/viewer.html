@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>runvm live view</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #0d1117; color: #c9d1d9;
+    font: 14px/1.5 system-ui, sans-serif; }
+  #frame { position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; }
+  video { max-width: 100%; max-height: 100%; background: #000; }
+  #status { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    padding: 8px 14px; border-radius: 6px; background: rgba(22,27,34,.85);
+    pointer-events: none; }
+  #status.hidden { display: none; }
+</style>
+</head>
+<body>
+<div id="frame"><video id="video" autoplay playsinline muted></video></div>
+<div id="status">connecting…</div>
+<script>
+(async () => {
+  const video = document.getElementById('video');
+  const status = document.getElementById('status');
+  const setStatus = (msg, hide) => {
+    status.textContent = msg;
+    status.classList.toggle('hidden', !!hide);
+  };
+  const token = location.pathname.split('/v/')[1] || '';
+
+  const pc = new RTCPeerConnection({ iceServers: [] });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.ontrack = (ev) => {
+    if (ev.streams && ev.streams[0]) {
+      video.srcObject = ev.streams[0];
+      setStatus('', true);
+    }
+  };
+
+  try {
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    // Send the offer only once its own ICE candidates are gathered, so the
+    // server's non-trickle answer can pair with a complete offer.
+    if (pc.iceGatheringState !== 'complete') {
+      await new Promise((resolve) => {
+        pc.addEventListener('icegatheringstatechange', () => {
+          if (pc.iceGatheringState === 'complete') resolve();
+        });
+      });
+    }
+    const resp = await fetch('/v/' + encodeURIComponent(token) + '/signal', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sdp: pc.localDescription.sdp }),
+    });
+    if (!resp.ok) {
+      throw new Error('signal failed (' + resp.status + '): ' + (await resp.text()));
+    }
+    const answer = await resp.json();
+    await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+    setStatus('negotiated, waiting for video…');
+  } catch (err) {
+    setStatus('error: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

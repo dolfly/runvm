@@ -35,6 +35,7 @@ import (
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/resources"
+	"github.com/dolfly/runvm/internal/stream"
 )
 
 //go:embed static
@@ -42,6 +43,11 @@ var staticFS embed.FS
 
 // cookieName is the session cookie the console hands out on login.
 const cookieName = "runvm_console"
+
+// liveViewerCookie binds a one-time live-view token to the browser that first
+// opened it, so a reload of the same page works while a second browser (or a
+// shared URL) is refused.
+const liveViewerCookie = "runvm_live_viewer"
 
 // sessionTTL bounds how long a login stays valid without re-authentication.
 const sessionTTL = 24 * time.Hour
@@ -72,6 +78,10 @@ type Options struct {
 	// reclaim history with the given reason (POST /api/sessions/close). It may
 	// be nil, in which case the endpoint answers 503.
 	CloseSession func(backend, session, reason string) error
+	// Live is the live-view hub: one-time token URLs + WebRTC streams of an h5
+	// session's WebView. It may be nil, in which case the /v/ and /api/live
+	// endpoints answer 404/503.
+	Live *stream.Hub
 	// Username and Password are the console login credentials. The caller is
 	// responsible for generating a password when none is configured; no
 	// default password may be baked in.
@@ -89,6 +99,7 @@ type Handler struct {
 	flags      func() (map[string]any, error)
 	setFlag    func(name string, value json.RawMessage) (map[string]any, error)
 	closeSess  func(backend, session, reason string) error
+	live       *stream.Hub
 	username   string
 	password   string
 	sessions   *sessionStore
@@ -104,6 +115,7 @@ func New(o Options) http.Handler {
 		flags:      o.Flags,
 		setFlag:    o.SetFlag,
 		closeSess:  o.CloseSession,
+		live:       o.Live,
 		username:   o.Username,
 		password:   o.Password,
 		sessions:   newSessionStore(),
@@ -118,6 +130,13 @@ func New(o Options) http.Handler {
 				return
 			}
 			http.NotFound(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/v/") {
+			// One-time live-view URLs are not behind the console login: the
+			// random token is the credential. The token itself is single-use and
+			// viewer-cookie bound.
+			h.serveLive(w, r)
 			return
 		}
 		h.serve(w, r)
@@ -270,6 +289,12 @@ func (h *Handler) handleAPI(w http.ResponseWriter, r *http.Request) {
 		h.handleFlagSet(w, r)
 	case r.URL.Path == "/api/sessions/close" && r.Method == http.MethodPost:
 		h.handleSessionsClose(w, r)
+	case r.URL.Path == "/api/live/create" && r.Method == http.MethodPost:
+		h.handleLiveCreate(w, r)
+	case r.URL.Path == "/api/live/revoke" && r.Method == http.MethodPost:
+		h.handleLiveRevoke(w, r)
+	case r.URL.Path == "/api/live/audit" && r.Method == http.MethodGet:
+		h.handleLiveAudit(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -366,6 +391,15 @@ func (s *sessionStore) revoke(t string) {
 	s.mu.Lock()
 	delete(s.tokens, t)
 	s.mu.Unlock()
+}
+
+// randomID returns a fresh random hex identifier for a live-view cookie.
+func randomID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(err) // crypto/rand is not expected to fail
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // --- status / resources ----------------------------------------------------
@@ -471,6 +505,179 @@ func (h *Handler) handleSessionsClose(w http.ResponseWriter, r *http.Request) {
 		results = append(results, item)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"closed": closed, "results": results})
+}
+
+// --- live view -------------------------------------------------------------
+
+// serveLive routes the /v/<token> tree: the viewer page and the signaling
+// endpoint. Everything else under /v/ is a 404.
+func (h *Handler) serveLive(w http.ResponseWriter, r *http.Request) {
+	if h.live == nil {
+		http.NotFound(w, r)
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/v/")
+	if rest == "" {
+		http.NotFound(w, r)
+		return
+	}
+	token := rest
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		token = rest[:i]
+	}
+	switch rest {
+	case token:
+		h.handleLiveViewer(w, r, token)
+	case token + "/signal":
+		h.handleLiveSignal(w, r, token)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// viewerID returns the live-view cookie value for this request, issuing a new
+// one when absent. The cookie is scoped to /v/ so it never touches the console
+// session or the MCP endpoint.
+func (h *Handler) viewerID(w http.ResponseWriter, r *http.Request) string {
+	if c, err := r.Cookie(liveViewerCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
+	v := randomID()
+	http.SetCookie(w, &http.Cookie{
+		Name:     liveViewerCookie,
+		Value:    v,
+		Path:     "/v/",
+		MaxAge:   3600,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	return v
+}
+
+// handleLiveViewer serves the viewer page after the one-time token exchange.
+// A refresh by the already-bound viewer still works; a different browser (or a
+// shared URL) is refused and audited.
+func (h *Handler) handleLiveViewer(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	viewer := h.viewerID(w, r)
+	if _, err := h.live.Consume(token, viewer); err != nil {
+		http.Error(w, err.Error(), http.StatusForbidden)
+		return
+	}
+	data, err := staticFS.ReadFile("static/viewer.html")
+	if err != nil {
+		http.Error(w, "viewer unavailable", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
+}
+
+// handleLiveSignal runs the offer/answer exchange for a bound viewer.
+func (h *Handler) handleLiveSignal(w http.ResponseWriter, r *http.Request, token string) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	viewer := h.viewerID(w, r)
+	var req struct {
+		SDP string `json:"sdp"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.SDP == "" {
+		http.Error(w, "missing sdp", http.StatusBadRequest)
+		return
+	}
+	answer, err := h.live.Signal(token, viewer, []byte(req.SDP))
+	if err != nil {
+		http.Error(w, err.Error(), liveErrorStatus(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sdp": string(answer)})
+}
+
+// liveErrorStatus maps the stream package's sentinel errors to HTTP codes so
+// the viewer page can show a precise reason.
+func liveErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, stream.ErrNoCompatibleCodec):
+		return http.StatusNotAcceptable
+	case errors.Is(err, stream.ErrEncoderUnavailable):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, stream.ErrNoSuchToken),
+		errors.Is(err, stream.ErrTokenUsed),
+		errors.Is(err, stream.ErrTokenExpired),
+		errors.Is(err, stream.ErrTokenRevoked):
+		return http.StatusForbidden
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// handleLiveCreate mints a one-time live-view link for an h5 session.
+func (h *Handler) handleLiveCreate(w http.ResponseWriter, r *http.Request) {
+	if h.live == nil {
+		http.Error(w, "live view is not available here", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Target string `json:"target"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.Target == "" {
+		http.Error(w, "missing target", http.StatusBadRequest)
+		return
+	}
+	tok, err := h.live.Create(req.Target, h.username)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url":        "/v/" + tok.Value,
+		"token":      tok.Value,
+		"target":     tok.Target,
+		"expires_at": tok.ExpiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// handleLiveRevoke revokes a token and tears its stream down.
+func (h *Handler) handleLiveRevoke(w http.ResponseWriter, r *http.Request) {
+	if h.live == nil {
+		http.Error(w, "live view is not available here", http.StatusServiceUnavailable)
+		return
+	}
+	var req struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	if req.Token == "" {
+		http.Error(w, "missing token", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": h.live.Revoke(req.Token, h.username)})
+}
+
+// handleLiveAudit returns the audit ring (who/when/which target/result).
+func (h *Handler) handleLiveAudit(w http.ResponseWriter, r *http.Request) {
+	if h.live == nil {
+		http.Error(w, "live view is not available here", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"entries": h.live.Audit()})
 }
 
 // handleResourcesList lists every resource the MCP server exposes, marking the
