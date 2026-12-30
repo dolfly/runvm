@@ -4,6 +4,7 @@ package stream
 
 import (
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -35,6 +36,12 @@ const (
 
 // vpxEncoder is one libvpx VP8 encoder instance.
 type vpxEncoder struct {
+	// mu serialises Encode against Close. The stream's send loop encodes while
+	// the stream Close path destroys the codec; without the lock, vpx_codec_
+	// destroy can run under an in-flight vpx_codec_encode (DO-807 F1).
+	mu     sync.Mutex
+	closed bool
+
 	handle uintptr
 	ctx    []byte // vpx_codec_ctx_t (opaque to us)
 	cfg    []byte // vpx_codec_enc_cfg_t
@@ -51,7 +58,7 @@ type vpxEncoder struct {
 // constant of the library (not exposed as a symbol), so the only reliable way
 // to pick the right one is to probe: a mismatched version makes init_ver fail
 // with VPX_CODEC_ABI_MISMATCH and we move to the next candidate.
-var vpxABICandidates = []int32{25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8}
+var vpxABICandidates = []int32{30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8}
 
 // libvpx sonames to try, newest first. The runtime image installs one of these;
 // the fallback list keeps a locally-built binary working too.
@@ -59,7 +66,46 @@ var libvpxNames = []string{
 	"libvpx.so.9", "libvpx.so.8", "libvpx.so.7", "libvpx.so.6", "libvpx.so.5", "libvpx.so",
 }
 
-// libvpx symbols, resolved once per encoder.
+// libvpx is loaded once per process and never Dlclosed. A stream's send loop
+// and its Close path race into the same encoder, and unmapping the library
+// while a vpx_codec_encode call is still executing segfaults the whole process
+// (DO-807 F1, crash at encoder_vpx.go encode). The handle therefore lives for
+// the process lifetime; individual codec contexts are still created per
+// encoder and destroyed in Close.
+var (
+	vpxLibOnce   sync.Once
+	vpxLibHandle uintptr
+	vpxLibErr    error
+)
+
+// loadVPXLib resolves the libvpx handle once. On first use it walks the soname
+// list and registers the symbol set against the first library that loads.
+func loadVPXLib() (uintptr, error) {
+	vpxLibOnce.Do(func() {
+		var lastErr error
+		for _, name := range libvpxNames {
+			handle, err := purego.Dlopen(name, purego.RTLD_NOW)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if err := loadVPX(handle); err != nil {
+				_ = purego.Dlclose(handle)
+				lastErr = err
+				continue
+			}
+			vpxLibHandle = handle
+			return
+		}
+		if lastErr == nil {
+			lastErr = ErrEncoderUnavailable
+		}
+		vpxLibErr = lastErr
+	})
+	return vpxLibHandle, vpxLibErr
+}
+
+// libvpx symbols, resolved once per process against the singleton handle.
 var (
 	vpxVp8Cx            func() uintptr
 	vpxEncConfigDefault func(iface, cfg uintptr, usage uint32) int32
@@ -110,29 +156,15 @@ func newVP8Encoder(w, h, fps int) (VideoEncoder, error) {
 	if fps <= 0 {
 		fps = 15
 	}
-	var lastErr error
-	for _, name := range libvpxNames {
-		handle, err := purego.Dlopen(name, purego.RTLD_NOW)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if err := loadVPX(handle); err != nil {
-			purego.Dlclose(handle)
-			lastErr = err
-			continue
-		}
-		enc, err := initVPX(handle, w, h, fps)
-		if err != nil {
-			purego.Dlclose(handle)
-			return nil, fmt.Errorf("libvpx (%s) init: %w", name, err)
-		}
-		return enc, nil
+	handle, err := loadVPXLib()
+	if err != nil {
+		return nil, fmt.Errorf("stream: vp8 encoder: %w", err)
 	}
-	if lastErr == nil {
-		lastErr = ErrEncoderUnavailable
+	enc, err := initVPX(handle, w, h, fps)
+	if err != nil {
+		return nil, fmt.Errorf("stream: vp8 encoder init: %w", err)
 	}
-	return nil, fmt.Errorf("stream: vp8 encoder: %w", lastErr)
+	return enc, nil
 }
 
 func initVPX(handle uintptr, w, h, fps int) (*vpxEncoder, error) {
@@ -206,6 +238,11 @@ func initVPX(handle uintptr, w, h, fps int) (*vpxEncoder, error) {
 func (e *vpxEncoder) Codec() Codec { return CodecVP8 }
 
 func (e *vpxEncoder) Encode(f Frame) ([]byte, bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil, false, errEncoderClosed
+	}
 	if err := e.pack(f); err != nil {
 		return nil, false, err
 	}
@@ -272,13 +309,19 @@ func (e *vpxEncoder) encode(w, h int, forceKF bool) ([]byte, bool, error) {
 }
 
 func (e *vpxEncoder) Close() error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.closed {
+		return nil
+	}
+	e.closed = true
 	if e.ctx != nil {
 		_ = vpxDestroy(slicePtr(e.ctx))
+		e.ctx = nil
 	}
-	if e.handle != 0 {
-		purego.Dlclose(e.handle)
-		e.handle = 0
-	}
+	// The libvpx handle is process-wide (see loadVPXLib) and must not be
+	// Dlclosed: another stream, or an in-flight encode under e.mu, may still
+	// need it.
 	return nil
 }
 

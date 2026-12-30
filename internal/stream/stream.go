@@ -51,6 +51,11 @@ var (
 	// ErrNoFrameSource means the h5 session the stream targets is gone or
 	// cannot be captured.
 	ErrNoFrameSource = errors.New("stream: no frame source for session")
+
+	// errEncoderClosed means Encode was called on an encoder the stream Close
+	// path already destroyed. The send loop treats it as "shutting down", not
+	// a fault worth auditing.
+	errEncoderClosed = errors.New("stream: encoder closed")
 )
 
 // Config carries the runtime knobs of a stream. Zero values are replaced with
@@ -58,8 +63,6 @@ var (
 type Config struct {
 	// TokenTTL is how long an issued token stays valid before first use.
 	TokenTTL time.Duration
-	// ViewerTTL is how long a consumed token's viewer cookie stays valid.
-	ViewerTTL time.Duration
 	// Width and Height are the capture/encode resolution; 1280x720 by default.
 	Width  int
 	Height int

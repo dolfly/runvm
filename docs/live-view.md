@@ -56,19 +56,23 @@ runvm http (console)
 
 **风险与缓解**：libvpx 的 `vpx_codec_*` ABI（`vpx_image_t`、`vpx_codec_enc_cfg_t`、`vpx_codec_cx_pkt_t` 布局）必须逐字段对齐；错一处是静默坏帧。缓解：编码器启动做一次冒烟自检（初始化→编码一帧→读回），失败则把 VP8 从可编码集合里剔除，协商落到"无可编码 codec"，流报错并写审计，绝不静默输出坏流。三个最易错的点已实测验证：`VPX_IMG_FMT_I420 = 0x102`（不是 1）、`vpx_codec_enc_cfg_t` 的 `g_lag_in_frames` 在偏移 44（前面是 `g_timebase` 结构体，不是两个连续 uint）、`vpx_codec_cx_pkt_t` 的 `buf`/`sz` 在偏移 8/16（前面是 `kind` 枚举 + 对齐 padding）。TO 的 e2e + PO 的性能实测是这条 ABI 的最终验证。
 
-**ABI 版本探测**：`vpx_codec_enc_init_ver` 的版本号是编译期常量、没有导出符号，且同一 soname（如 `libvpx.so.7`）在不同发行版间可能不同。实现不硬编码一个值，而是按候选表（25→8）逐个探测 `init_ver`，错配返回 `VPX_CODEC_ABI_MISMATCH` 就试下一个，命中即用。这消除了"换台机器 ABI 对不上"这一类环境坑。
+**ABI 版本探测**：`vpx_codec_enc_init_ver` 的版本号是编译期常量、没有导出符号，且同一 soname（如 `libvpx.so.7`）在不同发行版间可能不同。实现不硬编码一个值，而是按候选表（30→8）逐个探测 `init_ver`，错配返回 `VPX_CODEC_ABI_MISMATCH` 就试下一个，命中即用。这消除了"换台机器 ABI 对不上"这一类环境坑。
+
+**生命周期安全（DO-807 F1 修复）**：libvpx 句柄是**进程级单例、永不 `Dlclose`**——流的 `Close` 与 `sendLoop` 会并发进入编码器，若在途 `vpx_codec_encode` 执行期间卸载 .so，整个进程会 SIGSEGV（TO 复现的 viewer 断开即崩）；卸载交给进程退出。单个 codec 上下文仍按流创建/销毁，但 `vpxEncoder` 用一把互斥锁串行化 `Encode` 与 `Close`，`Close` 后置 `closed` 标记：`Close` 之后的 `Encode` 返回 `errEncoderClosed`（sendLoop 静默退出），`Close` 与在途 `Encode` 因锁不重叠。
 
 ## 5. 帧源与 headless 成对回收
 
-- 复用 h5 已有栅格化：macOS 走 `Frame.Snapshot()`（`h5.snapshot`），Linux 走 `xwd` 抓会话自有 X 根窗口（`h5.capturePNG`）。新增 `h5.Session.CapturePNG()`：与 `Screenshot()` 同一条采集路径，但**跳过** `Screenshot()` 里的 rAF 双拍 + 120ms 沉降——那两步是为"一次性截图必不黑屏"准备的，连续流不需要，跳过后才够 15fps。
-- `CapturePNG()` 不要求 `visible`，只要求会话**拥有**自己的 display（`own=true`）：headless 会话的私有 Xvfb 同样能抓。
+- 复用 h5 已有栅格化：macOS 走 `Frame.Snapshot()`（`h5.snapshot`），Linux 走 `xwd` 抓会话自有 X 根窗口（`h5.captureFrame`）。新增 `h5.Session.CaptureFrame()`：与 `Screenshot()` 同一条采集路径，但**跳过** `Screenshot()` 里的 rAF 双拍 + 120ms 沉降——那两步是为"一次性截图必不黑屏"准备的，连续流不需要——并且**不做 PNG 往返**（`captureFrame` 直接返回解码后的 `*image.RGBA`，源端走 `I420FromRGBA` 直转），省掉 `png.Encode` + `png.Decode` 两段纯浪费，这是把 fps 从 ~12 拉回 ≥15 的关键（DO-807 F3）。
+- `CaptureFrame()` 不要求 `visible`，只要求会话**拥有**自己的 display（`own=true`）。
+- **headless 黑屏修复（DO-807 F2）**：`web-host` 在 `own=true`（私有 Xvfb）时改用**真实映射窗口**（`Window: visible || own`）。glaze 的 Hidden offscreen 视图渲染在 X 根窗口之外，`xwd -root` 抓回来是全黑；真实窗口才会画到 X 根、被抓到。仅当 `own=false`（继承他人 DISPLAY）才保持 offscreen，避免把窗口摆到别人桌面上。
 - **headless 输出成对回收**是 h5 会话层已成立的保证：Xvfb 是 `web-host` 子进程的子进程，`Pdeathsig=SIGTERM` 绑在宿主主线程 + 父进程 reaper `wait4(-1)` 兜底。宿主正常退出、`SIGKILL`、异常退出三条路径都不会留孤儿 X server。流结束只停读帧，不动会话的 Xvfb（会话仍活着、还要用）。
 
 ## 6. token 与审计
 
 - token：`crypto/rand` 256-bit 十六进制。**一次性**：首次 `GET /v/<token>` 消费成功即绑定一个 viewer cookie；同一浏览器刷新仍可继续（视为同一 viewer，非新使用），换一个浏览器/换一台设备（不同 cookie）再用同一 token 立即拒绝（403）并写审计。
-- TTL：token 发行后 `liveTokenTTL`（默认 5 分钟）内未使用则过期；使用后 viewer cookie 生效期内可继续信令。
-- 撤销：`/api/live/revoke`（控制台登录态）即时失效；流关闭/会话结束也撤销。
+- TTL：**只约束"首次使用前"的时长**（`liveTokenTTL`，默认 5 分钟）。一旦消费绑定 viewer，token TTL 就不再参与——已绑定 viewer 的刷新在 viewer cookie 生效期内始终放行（DO-807 F4：viewer cookie 有独立 TTL，token TTL 过期不拒绝已绑定 viewer）。
+- 撤销：`/api/live/revoke`（控制台登录态）即时失效；**幂等**——重复撤销同一 token 返回 `false` 且不重复写审计（DO-807 F6）；流关闭/会话结束也撤销。
+- 过期未消费 token 的流资源回收：hub 后台 reap 循环（周期 `min(TokenTTL/2, 1m)`）把 TTL 过期且从未被消费的 token 对应流关掉并清理（DO-807 F5），不再等到进程退出。
 - 审计：内存 ring（进程内）+ 一条可选 JSONL 文件（`RUNVM_LIVE_AUDIT_FILE` 指向的路径；未设则仅内存）。每条记录：`who`（viewer cookie 指纹 / 控制台操作者）、`when`、`target`（h5 会话 id）、`action`（issued/consumed/rejected/revoked/closed/error）、`detail`（拒绝原因）。
 - 二次使用/过期/撤销的**拒绝记录必须可查**：`result=rejected` 带原因。
 
@@ -103,4 +107,4 @@ runvm http (console)
 
 - 不动 multica 生产 / NAS / CT131 现有服务（实测在本机或 CT131 隔离目录）。
 - 不新增公网监听、不做 TURN/中继。
-- 不改 `CGO_ENABLED=0`、不改 MCP 传输、不改 h5 采集层（只加一个跳过沉降的快速入口）。
+- 不改 `CGO_ENABLED=0`、不改 MCP 传输。h5 层只做两处必要改动：`web-host` 在私有 Xvfb 上映射真实窗口（F2）、加一个不做 PNG 往返的 `CaptureFrame` 快速入口（F3）；采集层其余不变。

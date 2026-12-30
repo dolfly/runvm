@@ -1,10 +1,8 @@
 package stream
 
 import (
-	"bytes"
 	"context"
 	"image"
-	_ "image/png" // registers the PNG decoder for the capture payload
 	"time"
 
 	"github.com/dolfly/runvm/internal/h5"
@@ -12,7 +10,8 @@ import (
 
 // h5Source adapts an h5 session's capture into the continuous Source the send
 // loop consumes. It reuses the session's rasterization (no new capture layer):
-// every NextFrame grabs one PNG and converts it to I420.
+// every NextFrame grabs one frame as a decoded image and converts it to I420,
+// with no PNG round-trip.
 type h5Source struct {
 	sess *h5.Session
 	w, h int
@@ -26,11 +25,7 @@ func NewH5Source(sess *h5.Session) (Source, error) {
 	}
 	// Dimensions come from the first capture rather than an option: the page
 	// host decides its own viewport, and the encoder must match reality.
-	png, err := sess.CapturePNG()
-	if err != nil {
-		return nil, err
-	}
-	img, _, err := image.Decode(bytes.NewReader(png))
+	img, err := sess.CaptureFrame()
 	if err != nil {
 		return nil, err
 	}
@@ -43,17 +38,22 @@ func (s *h5Source) NextFrame(ctx context.Context) (Frame, error) {
 	if err := ctx.Err(); err != nil {
 		return Frame{}, err
 	}
-	png, err := s.sess.CapturePNG()
+	img, err := s.sess.CaptureFrame()
 	if err != nil {
 		return Frame{}, err
 	}
-	img, _, err := image.Decode(bytes.NewReader(png))
-	if err != nil {
-		return Frame{}, err
-	}
-	f := I420FromImage(img)
+	f := i420(img)
 	f.PTS = time.Since(s.sess.CreatedAt())
 	return f, nil
+}
+
+// i420 converts a captured frame to I420, taking the direct RGBA path when the
+// capture backend already produced *image.RGBA (xwd/PrintWindow do).
+func i420(img image.Image) Frame {
+	if rgba, ok := img.(*image.RGBA); ok {
+		return I420FromRGBA(rgba)
+	}
+	return I420FromImage(img)
 }
 
 // Close is a no-op: the source borrows the session's display and must not tear
