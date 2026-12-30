@@ -38,6 +38,7 @@ import (
 	"github.com/dolfly/runvm/internal/policy"
 	"github.com/dolfly/runvm/internal/reaper"
 	"github.com/dolfly/runvm/internal/resources"
+	"github.com/dolfly/runvm/internal/stream"
 	"github.com/dolfly/runvm/internal/tools"
 )
 
@@ -180,6 +181,23 @@ func serveHTTP(args []string) {
 	set.ConsolePasswordSet = true
 	set.TokenSet = *token != ""
 
+	// The live-view hub mints one-time tokens and streams an h5 session's
+	// WebView over WebRTC. The source factory resolves a session id back to its
+	// live session; the audit log (optional JSONL) records every token and
+	// stream event so a rejected link is always explainable.
+	liveAudit, aerr := stream.NewAudit(os.Getenv("RUNVM_LIVE_AUDIT_FILE"))
+	if aerr != nil {
+		fmt.Fprintf(os.Stderr, "runvm: live audit disabled: %v\n", aerr)
+	}
+	liveHub := stream.NewHub(stream.Config{}, liveAudit, func(target string) (stream.Source, error) {
+		sess, ok := set.H5.Get(target)
+		if !ok {
+			return nil, stream.ErrNoFrameSource
+		}
+		return stream.NewH5Source(sess)
+	})
+	defer liveHub.Close()
+
 	handler := console.New(console.Options{
 		MCP:          mcpHandler,
 		Server:       server,
@@ -188,6 +206,7 @@ func serveHTTP(args []string) {
 		Flags:        func() (map[string]any, error) { return set.Flags() },
 		SetFlag:      set.UpdateFlag,
 		CloseSession: set.CloseSession,
+		Live:         liveHub,
 		Username:     consoleUser,
 		Password:     consolePassword,
 	})
@@ -380,6 +399,7 @@ environment:
   RUNVM_HTTP_AUTH_WINDOW  sliding window for counting bearer failures, e.g. 1m (default 1m)
   RUNVM_CONSOLE_USER      console login username (default admin)
   RUNVM_CONSOLE_PASSWORD  console login password (generated and printed if unset)
+  RUNVM_LIVE_AUDIT_FILE   append live-view audit events here as JSONL (optional; in-memory ring only if unset)
   RUNVM_ASSETS     path to golem's bionic sysroot (assets/android/sdk23)
   RUNVM_ENGINE   default CPU backend, e.g. unicorn
   RUNVM_RESOURCES_DIR   writable resource root (default ./runvm-resources)

@@ -518,6 +518,33 @@ func (s *Session) Screenshot() ([]byte, error) {
 	return capturePNG(display, pid)
 }
 
+// CapturePNG grabs one frame as PNG for live streaming. It is Screenshot()
+// minus the rAF double-wait and 120ms settle: those exist to guarantee a single
+// screenshot never comes back blank, but a continuous stream wants the fastest
+// honest capture and tolerates an occasional un-painted frame. Unlike
+// Screenshot it does not require the page to be visible — only that the host
+// owns its display — so a headless session on its private Xvfb can be captured
+// too.
+func (s *Session) CapturePNG() ([]byte, error) {
+	if png, err := s.snapshot(); err == nil {
+		return png, nil
+	} else if !errors.Is(err, errSnapshotUnsupported) {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	display, own := s.display, s.own
+	s.mu.Unlock()
+	if err := captureSupported(own, display); err != nil {
+		return nil, fmt.Errorf("h5_capture: %w", err)
+	}
+	var pid uint32
+	if s.cmd != nil && s.cmd.Process != nil {
+		pid = uint32(s.cmd.Process.Pid)
+	}
+	return capturePNG(display, pid)
+}
+
 // SetLastScreenshot remembers the most recent capture, so it can be read back
 // as a resource instead of only through the tool result.
 func (s *Session) SetLastScreenshot(png []byte) {

@@ -224,6 +224,15 @@ export function renderSessions(): HTMLElement {
       ? el("button", { class: "btn danger sm", onclick: (e: Event) => { e.stopPropagation(); void closeOne(r); } }, t("sessions.close"))
       : el("span", { class: "mute" }, t("sessions.detail.no_close"));
 
+    const actionCell = el("td", { class: "action-col" });
+    if (isLive && r.backend === "h5") {
+      actionCell.appendChild(el("button", {
+        class: "btn sm",
+        onclick: (e: Event) => { e.stopPropagation(); void openLive(r); },
+      }, t("sessions.live")));
+    }
+    actionCell.appendChild(closeCell);
+
     const chevron = el("span", { class: "chev" }, expanded.has(key) ? "▾" : "▸");
 
     function rowClass(): string {
@@ -240,7 +249,7 @@ export function renderSessions(): HTMLElement {
     tr.appendChild(el("td", { class: "mono", title: r.target }, r.target || "—"));
     tr.appendChild(el("td", { class: "mono" }, r.lastUsed ? fmtTimeShort(r.lastUsed) : "—"));
     tr.appendChild(el("td", {}, status));
-    tr.appendChild(el("td", { class: "action-col" }, closeCell));
+    tr.appendChild(actionCell);
 
     // Clicking anywhere on the row (except the checkbox and close button, which
     // stop propagation) toggles the detail panel.
@@ -300,6 +309,19 @@ export function renderSessions(): HTMLElement {
     );
     if (!ok) return;
     await doClose([{ backend: r.backend, session: r.session }]);
+  }
+
+  // openLive mints a one-time live-view link for an h5 session and opens the
+  // viewer page in a new tab. The link is single-use and viewer-bound, so it is
+  // never stored anywhere.
+  async function openLive(r: Row) {
+    try {
+      const res = await api.liveCreate(r.session);
+      window.open(res.url, "_blank", "noopener");
+      toast("ok", t("sessions.live_created", { url: res.url }));
+    } catch (e) {
+      toast("danger", t("sessions.live_failed"), e instanceof Error ? e.message : String(e));
+    }
   }
 
   async function closeSelected() {

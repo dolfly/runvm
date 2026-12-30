@@ -122,6 +122,12 @@ export const api = {
   ): Promise<{ closed: number; results: CloseSessionResult[] }> {
     return req("POST", "/api/sessions/close", { sessions: items });
   },
+  liveCreate(target: string): Promise<{ url: string; token: string; target: string; expires_at: string }> {
+    return req("POST", "/api/live/create", { target });
+  },
+  liveRevoke(token: string): Promise<{ ok: boolean }> {
+    return req("POST", "/api/live/revoke", { token });
+  },
 };
 
 // --- types (mirror the backend shapes) ---
