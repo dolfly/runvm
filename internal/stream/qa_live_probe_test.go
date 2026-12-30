@@ -132,10 +132,13 @@ func TestQALiveProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Count RTP for 6 seconds, report per-second rates.
+	// Count RTP for 6 seconds, report per-second packet and frame rates.
+	// VP8 payload descriptor (RFC 7741 §4.2): byte0 = X R N S PartID; S=1
+	// marks the first packet of a frame, so counting S-bits yields the true
+	// delivered frame rate (multi-packet frames only count once).
 	deadline := time.Now().Add(6 * time.Second)
 	windowStart := time.Now()
-	count, total := 0, 0
+	count, total, frames, totalFrames := 0, 0, 0, 0
 	first := time.Time{}
 	for time.Now().Before(deadline) {
 		select {
@@ -147,15 +150,20 @@ func TestQALiveProbe(t *testing.T) {
 			}
 			count++
 			total++
+			if len(pkt.Payload) > 0 && pkt.Payload[0]&0x10 != 0 { // VP8 S bit
+				frames++
+				totalFrames++
+			}
 			if time.Since(windowStart) >= time.Second {
-				fmt.Printf("RTP rate: %d pkt/s\n", count)
-				count = 0
+				fmt.Printf("RTP rate: %d pkt/s, %d frame/s\n", count, frames)
+				count, frames = 0, 0
 				windowStart = time.Now()
 			}
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
-	fmt.Printf("total RTP packets in 6s: %d (%.1f/s)\n", total, float64(total)/6)
+	fmt.Printf("total RTP packets in 6s: %d (%.1f/s), frames: %d (%.1f fps)\n",
+		total, float64(total)/6, totalFrames, float64(totalFrames)/6)
 	if total == 0 {
 		t.Fatal("no RTP packets received")
 	}

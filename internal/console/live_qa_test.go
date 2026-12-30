@@ -388,14 +388,13 @@ func TestQALiveNilHub(t *testing.T) {
 	}
 }
 
-// TestQALiveReloadAfterTokenTTL pins the OBSERVED current behavior for a
-// viewer who reloads the page after the token TTL elapsed post-consume:
-// Consume checks expiry before the bound-viewer branch, so the reload is
-// refused with "token expired" even though docs/live-view.md §6 describes the
-// viewer-cookie era as lasting beyond the TTL. Cross-validation found this
-// deviation (reported as a general defect, DO-807 follow-up); the WebRTC
-// signaling path (Authorize) has no such expiry and keeps working. If the
-// contract is fixed, this test must flip to 200.
+// TestQALiveReloadAfterTokenTTL verifies the F4-fixed contract: a viewer
+// who reloads the page after the token TTL elapsed post-consume is still
+// admitted (200). The token TTL bounds time-to-first-use only; once a
+// viewer is bound, the viewer cookie (with its own, longer TTL) carries
+// the session, matching docs/live-view.md §6. Before the fix this reload
+// was refused 403 "token expired" while signaling (Authorize) still
+// passed — two contradictory semantics on one token.
 func TestQALiveReloadAfterTokenTTL(t *testing.T) {
 	ts, _ := newQALiveConsole(t, stream.Config{TokenTTL: 100 * time.Millisecond})
 	cookie := login(t, ts.URL, "admin", "pw")
@@ -415,8 +414,21 @@ func TestQALiveReloadAfterTokenTTL(t *testing.T) {
 	time.Sleep(150 * time.Millisecond) // past the token TTL, within cookie MaxAge
 
 	respB, body := rawReq(t, http.MethodGet, ts.URL+url, map[string]string{liveViewerCookie: viewerA}, nil, "")
-	t.Logf("bound-viewer reload after TTL: %d %q", respB.StatusCode, strings.TrimSpace(body))
-	if respB.StatusCode != http.StatusForbidden {
-		t.Fatalf("pinned deviation changed: reload after TTL = %d, currently 403", respB.StatusCode)
+	if respB.StatusCode != http.StatusOK {
+		t.Fatalf("bound-viewer reload after TTL = %d %q, want 200 (F4)", respB.StatusCode, strings.TrimSpace(body))
+	}
+
+	// A DIFFERENT viewer must still be refused after the TTL (second use).
+	respC, _ := rawReq(t, http.MethodGet, ts.URL+url, nil, nil, "")
+	if respC.StatusCode != http.StatusForbidden {
+		t.Fatalf("second viewer after TTL = %d, want 403", respC.StatusCode)
+	}
+
+	// And a never-consumed token still expires on the TTL.
+	_, url2 := qaCreateLink(t, ts, cookie, "sess-ok")
+	time.Sleep(150 * time.Millisecond)
+	respD, _ := rawReq(t, http.MethodGet, ts.URL+url2, nil, nil, "")
+	if respD.StatusCode != http.StatusForbidden {
+		t.Fatalf("unconsumed token after TTL = %d, want 403", respD.StatusCode)
 	}
 }

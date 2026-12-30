@@ -488,6 +488,47 @@ func TestQAHubCreateSameTargetTwice(t *testing.T) {
 	}
 }
 
+// TestQAHubReapsExpiredUnconsumed covers F5: a link that expires before
+// first use must have its stream torn down by the hub's background reap
+// loop (source Close called, token purged) — not linger until hub.Close.
+func TestQAHubReapsExpiredUnconsumed(t *testing.T) {
+	audit, _ := NewAudit("")
+	closed := make(chan struct{}, 1)
+	h := NewHub(Config{TokenTTL: 200 * time.Millisecond}, audit, func(target string) (Source, error) {
+		return &closeTrackSource{Source: NewTestSource(16, 16, time.Millisecond), closed: closed}, nil
+	})
+	defer h.Close()
+
+	tok, err := h.Create("sess-x", "op")
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Reap interval is TokenTTL/2 clamped to >=1s; allow several cycles.
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("expired unconsumed stream was not reaped within 5s (F5)")
+	}
+
+	if _, err := h.Consume(tok.Value, "viewer"); err == nil {
+		t.Fatal("reaped token still consumable")
+	}
+}
+
+type closeTrackSource struct {
+	Source
+	closed chan struct{}
+}
+
+func (s *closeTrackSource) Close() error {
+	select {
+	case s.closed <- struct{}{}:
+	default:
+	}
+	return s.Source.Close()
+}
+
 // TestQANegotiateDuplicateOffered ensures duplicate codec entries in an offer
 // cannot confuse the picker.
 func TestQANegotiateDuplicateOffered(t *testing.T) {
