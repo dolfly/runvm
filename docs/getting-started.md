@@ -17,9 +17,11 @@ unzip runvm_0.9.0_linux_amd64.zip
 **Docker**：镜像里已经把两个后端要的运行时装齐了（WebKitGTK、Xvfb、xwd、Mesa、libunicorn、中文字体）。
 
 ```bash
-docker run --rm ghcr.io/dolfly/runvm doctor      # 自检
-docker run --rm -i ghcr.io/dolfly/runvm          # MCP over stdio
+docker run --rm ghcr.io/dolfly/runvm:v0.14.0 doctor      # 自检
+docker run --rm -i ghcr.io/dolfly/runvm:v0.14.0          # MCP over stdio
 ```
+
+可部署 tag 只有 `v<semver>` 与 `sha-<短sha>` 两种（`main`/`latest` 已不产出），示例 pin 的 `v0.14.0` 是当前最新版本。
 
 **从源码**：Go 1.27+；Linux 需要 `libwebkit2gtk-4.1-0`、`xvfb`、`libgl1-mesa-dri`、`x11-apps`；Android 后端需要 `libunicorn2`。
 

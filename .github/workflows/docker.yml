@@ -1,5 +1,24 @@
 name: docker
 
+# Deployable image tags are exactly two, both immutable (no floating tags):
+#
+#   v<semver>    e.g. v0.14.0 — matches the release tag that release.yml turns
+#                into release archives; the image tag keeps the `v` prefix.
+#   sha-<short>  e.g. sha-9f2c1a3 — build fingerprint of every push.
+#
+# Floating tags are deliberately NOT produced (`flavor: latest=false`, no
+# branch-ref / major.minor entries): `main`, `latest`, and `<major>.<minor>` all
+# move on every merge, so none is a deployable identity (L1 R-B4). Deploy
+# manifests must pin one of the two tags above.
+#
+# Architectures: linux/amd64 + linux/arm64.
+#   - amd64 is the deploy-host architecture (CT131 is x86_64).
+#   - arm64 is kept (DO-853 decision, dolfly 2026-12-31): macOS (Apple Silicon)
+#     runs the linux/arm64 *image* via Docker Desktop; Android Termux (aarch64)
+#     runs the linux/arm64 *binary* from scripts/release.sh (no Docker daemon in
+#     Termux). Both verify the same way: `docker pull <tag>` then
+#     `runvm version` / `runvm doctor` (L1 R-G4).
+
 on:
   push:
     branches: [main]
@@ -30,10 +49,10 @@ jobs:
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
+          flavor: |
+            latest=false
           tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=ref,event=branch
+            type=semver,pattern={{raw}}
             type=sha,format=short
 
       - uses: docker/build-push-action@v6
@@ -51,7 +70,11 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: smoke test the image
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
         run: |
-          # The image is the artifact; boot it once and ask it to prove itself.
-          docker run --rm ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }} version
-          docker run --rm ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }} doctor
+          # sha-<short> is pushed on every run (branch and tag alike), so it is
+          # the stable tag to smoke-test against regardless of the trigger.
+          tag="sha-${GITHUB_SHA::7}"
+          docker run --rm "${IMAGE}:${tag}" version
+          docker run --rm "${IMAGE}:${tag}" doctor
