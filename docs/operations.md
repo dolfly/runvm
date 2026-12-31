@@ -173,7 +173,7 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD='…' runvm http
 
 | tag 形态 | 例 | 何时产出 | 可部署 |
 |---|---|---|---|
-| `v<semver>` | `v0.14.0` | 推 `v*` tag 时（与 release 资产同源） | ✅ |
+| `v<semver>` | `v0.15.0` | 推 `v*` tag 时（与 release 资产同源） | ✅ |
 | `sha-<短sha>` | `sha-9f2c1a3` | 每次 push 到 `main` / tag | ✅ |
 
 `main`、`latest`、`<major>.<minor>` 这类随合入浮动的 tag **一律不产出**，也不进任何部署清单（L1 R-B4）。部署时 pin 上面两种之一，**不要裸用 `ghcr.io/dolfly/runvm`**（隐含 `:latest`，已不存在）。
@@ -189,17 +189,18 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD='…' runvm http
 
 ```bash
 # 部署：pin 可部署 tag，不要裸用 :latest
-docker pull ghcr.io/dolfly/runvm:v0.14.0
+docker pull ghcr.io/dolfly/runvm:v0.15.0
 docker run --rm -p 127.0.0.1:8765:8765 \
-  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:v0.14.0 http -addr 0.0.0.0:8765
+  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:v0.15.0 http -addr 0.0.0.0:8765
 
 # 回滚：换成上一个已知良好的 tag 重新部署
-docker pull ghcr.io/dolfly/runvm:v0.13.0
+# 上一版的历史可拉形态：无 v 前缀 `0.14.0`，或 pin 其 sha tag `sha-f2a5141`
+docker pull ghcr.io/dolfly/runvm:0.14.0
 docker run --rm -p 127.0.0.1:8765:8765 \
-  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:v0.13.0 http -addr 0.0.0.0:8765
+  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:0.14.0 http -addr 0.0.0.0:8765
 
 # 按 digest 回滚（最稳：锁定不可变内容，与 tag 是否重打无关）
-docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/dolfly/runvm:v0.14.0
+docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/dolfly/runvm:v0.15.0
 # 记下 sha256:... 后精确拉取
 docker run --rm ghcr.io/dolfly/runvm@sha256:<digest> http -addr 0.0.0.0:8765
 ```
