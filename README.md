@@ -73,19 +73,21 @@ Alpine/musl **不在**发布矩阵里:purego 无 cgo 只支持 glibc,musl 需要
 
 ```bash
 # 自检:会真的启动 WebKit 与 bionic
-docker run --rm ghcr.io/dolfly/runvm doctor
+docker run --rm ghcr.io/dolfly/runvm:v0.14.0 doctor
 
 # MCP over stdio(客户端按 docker run -i 的方式拉起)
-docker run --rm -i ghcr.io/dolfly/runvm
+docker run --rm -i ghcr.io/dolfly/runvm:v0.14.0
 
 # 远程访问:容器内绑 0.0.0.0,宿主机只暴露回环
 docker run --rm -p 127.0.0.1:8765:8765 \
   -e RUNVM_TOKEN=$(openssl rand -hex 16) \
-  ghcr.io/dolfly/runvm http -addr 0.0.0.0:8765
+  ghcr.io/dolfly/runvm:v0.14.0 http -addr 0.0.0.0:8765
 
 # 产物落在挂载目录里(截图 / PDF)
-docker run --rm -v "$PWD:/work" ghcr.io/dolfly/runvm ...
+docker run --rm -v "$PWD:/work" ghcr.io/dolfly/runvm:v0.14.0 ...
 ```
+
+可部署 tag 只有 `v<semver>`（如 `v0.14.0`）与 `sha-<短sha>` 两种，`main`/`latest` 不再产出；部署清单里 pin 这两种之一（见 [运行与运维](docs/operations.md)）。
 
 自己构建:
 

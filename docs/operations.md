@@ -167,15 +167,44 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD='…' runvm http
 
 `engines.created` 超过池大小，说明引擎在回收或重建——长跑时这是"为什么变慢了"的第一手线索。`reclaimed` 说明哪些会话被服务端自动关掉、为什么、什么时候。`persistence.sessions` 的 `stale` 条目只存在于台账里：没有句柄可用，`reopen` 是把它拿回来的参数。
 
-## 容器
+## 镜像与部署
+
+镜像坐标唯一：`ghcr.io/dolfly/runvm`。可部署 tag 只有两种、都不可变（合入不浮动）：
+
+| tag 形态 | 例 | 何时产出 | 可部署 |
+|---|---|---|---|
+| `v<semver>` | `v0.14.0` | 推 `v*` tag 时（与 release 资产同源） | ✅ |
+| `sha-<短sha>` | `sha-9f2c1a3` | 每次 push 到 `main` / tag | ✅ |
+
+`main`、`latest`、`<major>.<minor>` 这类随合入浮动的 tag **一律不产出**，也不进任何部署清单（L1 R-B4）。部署时 pin 上面两种之一，**不要裸用 `ghcr.io/dolfly/runvm`**（隐含 `:latest`，已不存在）。
+
+架构：`linux/amd64` + `linux/arm64` 双架构。
+
+- `linux/amd64`：部署主机 CT131（x86_64）用的架构。
+- `linux/arm64`（保留，DO-853 决策 2026-12-31）：
+  - macOS（Apple Silicon，`darwin/arm64`）经 Docker Desktop 消费 `linux/arm64` **镜像**；
+  - Android Termux（aarch64）直接跑 `scripts/release.sh` 出的 `linux/arm64` **二进制**（Termux 无 Docker daemon，不消费镜像）。
+
+两条 arm64 路径的验证方式一致：`docker pull`（或下载二进制）后跑 `runvm version` / `runvm doctor` 自证（L1 R-G4）。
 
 ```bash
-docker run --rm ghcr.io/dolfly/runvm doctor
+# 部署：pin 可部署 tag，不要裸用 :latest
+docker pull ghcr.io/dolfly/runvm:v0.14.0
 docker run --rm -p 127.0.0.1:8765:8765 \
-  -e RUNVM_TOKEN=$TOKEN ghcr.io/dolfly/runvm http -addr 0.0.0.0:8765
+  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:v0.14.0 http -addr 0.0.0.0:8765
+
+# 回滚：换成上一个已知良好的 tag 重新部署
+docker pull ghcr.io/dolfly/runvm:v0.13.0
+docker run --rm -p 127.0.0.1:8765:8765 \
+  -e RUNVM_TOKEN="$TOKEN" ghcr.io/dolfly/runvm:v0.13.0 http -addr 0.0.0.0:8765
+
+# 按 digest 回滚（最稳：锁定不可变内容，与 tag 是否重打无关）
+docker inspect --format '{{index .RepoDigests 0}}' ghcr.io/dolfly/runvm:v0.14.0
+# 记下 sha256:... 后精确拉取
+docker run --rm ghcr.io/dolfly/runvm@sha256:<digest> http -addr 0.0.0.0:8765
 ```
 
-镜像非 root（uid 10001），`/work` 可写，`HEALTHCHECK` 用 `runvm version`。多架构：`linux/amd64`、`linux/arm64`。
+镜像非 root（uid 10001），`/work` 可写，`HEALTHCHECK` 用 `runvm version`。
 
 ## 排障
 
