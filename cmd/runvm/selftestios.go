@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/dolfly/runvm/internal/ios"
 	"github.com/dolfly/runvm/internal/ios/iosprobe"
@@ -27,6 +28,9 @@ func selftestIOS() int {
 
 	sess, err := ios.Open(path, ios.OpenOptions{Pool: 1})
 	if err != nil {
+		if code := iosOpenCode(err); code == 2 {
+			return 2
+		}
 		fmt.Printf("✗ ios     open: %v\n", err)
 		return 1
 	}
@@ -54,4 +58,15 @@ func selftestIOS() int {
 	fmt.Printf("✓ ios     Mach-O arm64 dylib, add(3,4)=%d, engine %s, imports %d (%v), no bionic and no JNI\n",
 		res.Value, sess.Engine(), len(imports), imports)
 	return 0
+}
+
+// iosOpenCode maps an ios.Open error to the exit code selftestIOS documents:
+// 2 when no CPU backend is compiled in (a pure-Go build without -tags unicorn),
+// 1 for any other open failure. runvm cannot import golem's internal sentinel,
+// so it matches the sentinel's message text.
+func iosOpenCode(err error) int {
+	if err != nil && strings.Contains(err.Error(), "no CPU backend compiled in") {
+		return 2
+	}
+	return 1
 }
