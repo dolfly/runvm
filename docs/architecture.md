@@ -63,7 +63,7 @@ runvm web-host（子进程，主 goroutine = WebView 事件循环）
 
 ## Pi 适配层（进程内 pigo）
 
-Pi coding agent 不走子进程：runvm 把 **pigo**（Pi 的 Go 重实现，`github.com/smallnest/pigo`）直接编译进二进制，一个 `pi_open` = 一个进程内的 `agent.Session`，根目录（`cwd`）通常指向一个 git worktree。MCP 仍是唯一入口，pigo 只是又一个后端——Docker 镜像因此不再需要 Node 或 `pi` CLI，`pi_*` 不会再因缺运行时返回 `spawn_failed`。
+Pi coding agent 不走子进程：runvm 把 **pigo**（Pi 的 Go 重实现，`github.com/smallnest/pigo`，经 `replace` 指向 fork `github.com/dolfly/pigo v0.5.47-fix.1`）直接编译进二进制，一个 `pi_open` = 一个进程内的 `agent.Session`，根目录（`cwd`）通常指向一个 git worktree。MCP 仍是唯一入口，pigo 只是又一个后端——Docker 镜像因此不再需要 Node 或 `pi` CLI，`pi_*` 不会再因缺运行时返回 `spawn_failed`。
 
 ```
 runvm（主进程，MCP 读循环 + 每请求一个 goroutine）
@@ -78,16 +78,17 @@ runvm（主进程，MCP 读循环 + 每请求一个 goroutine）
 - **稳定错误码**：失败只从固定集合里出——`spawn_failed`（会话建不起来：目录不存在 / 模型或 provider 解析失败）、`closed`（已关或回前退出）、`command_failed`（模型/provider 报错，原文保留）、`timeout`。`bash` 的非零退出码是**数据不是异常**（`exit_code` 字段），与 h5 的 `isError` 语义一致；pigo 内部 panic 会被 recover 转成 `command_failed`，不带倒整个服务。
 - **worktree 从零可复现**：`pi_open {"cwd": <worktree>}` 启动即校验（目录存在、模型/provider 可解析），不假等。见 `examples/pi/README.md`。
 
-**子进程收割**：`pi_bash` 的 shell 子进程必须走 `reaper.StartCmd`/`reaper.Wait`（runvm 主进程装了 SIGCHLD + `wait4(-1)` 收割循环，裸 `cmd.Run()`/`cmd.Wait()` 会与它抢同一个子进程、并发下间歇报 `waitid: no child processes`）。stdout/stderr 走两条 `StdoutPipe` 并发 drain（否则 stderr 写满管道会死锁）。**已知限制**：pigo 内建 agent bash 工具（模型在 `pi_prompt` 内自主跑 bash 时触发）仍用裸 `exec.CommandContext`+`Wait`，同样会与 reaper 竞争——这是 pigo 上游的依赖层问题；runvm 侧修好的只有 `pi_bash` 工具面，内建 bash 的并发子进程场景建议改走显式 `pi_bash`，或待上游修复（fork/替换依赖）。
+**子进程收割**：`pi_bash` 的 shell 子进程必须走 `reaper.StartCmd`/`reaper.Wait`（runvm 主进程装了 SIGCHLD + `wait4(-1)` 收割循环，裸 `cmd.Run()`/`cmd.Wait()` 会与它抢同一个子进程、并发下间歇报 `waitid: no child processes`）。stdout/stderr 走两条 `StdoutPipe` 并发 drain（否则 stderr 写满管道会死锁）。pigo **内建 agent bash 工具**（模型在 `pi_prompt` 内自主跑 bash 时触发）走 fork 加的 `proc` 接缝：`dolfly/pigo` 的 `BashTool` 前台/后台子进程改经 `proc.Proc` 接口 `Start`/`Wait`，runvm 在 `internal/pi/reaper_proc.go` 的 `init()` 里把 `proc.Default` 换成 reaper 实现，因此内建 bash 同样走 `reaper.StartCmd`/`reaper.Wait`，不再与收割循环抢子进程。**仍用裸 `os/exec` 的残留路径**：`grep_ripgrep`、`verification`、git 快照 `FileSnapshotRecorder`——未接缝，多子进程活动下理论上有同类竞态，建议另开卡跟进。
 
 Pi 会话像 android/ios 一样是**不可复原**的：agent 状态在进程内，随服务终止，台账只留记录 + `target`（worktree 路径），`stale` 原因写明「pi agent is in-process and never persisted; call pi_open with cwd …」。
 
-## 两个 fork
+## 三个 fork
 
 | fork | 加了什么 | 为什么必须 fork |
 |---|---|---|
 | `dolfly/glaze` | `Snapshotter` 旁路接口 + macOS `takeSnapshotWithConfiguration:` | 上游没有截图 API |
 | `dolfly/webframe-fork` | `Frame.Snapshot()` | `Frame` 把 `glaze.WebView` 藏着 |
+| `dolfly/pigo` | 公开 `proc` 接缝（`Proc`/`ExitError`/`Default`），内建 bash 工具子进程可注入执行器 | 把 pigo 内建 bash 子进程也导到 runvm 的 reaper，规避 SIGCHLD 收割竞态 |
 
 `Snapshotter` **不是** `WebView` 的方法——加在接口上会让 Linux/Windows 后端编译不过。两者都按 tag 钉住，runvm 只保留一条 `replace`。
 
