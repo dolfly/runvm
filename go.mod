@@ -60,3 +60,8 @@ require (
 // github.com/dolfly/glaze. That module is required by its own path, so there
 // is no glaze replace here.
 replace tractor.dev/webframe => github.com/dolfly/webframe-fork v0.3.0
+
+// pigo fork adds a proc seam so its internal bash tool can route child
+// processes through runvm's reaper (see internal/pi/reaper_proc.go). Tag
+// v0.5.47-fix.1 = upstream v0.5.47 + DO-904 reaper seam.
+replace github.com/smallnest/pigo => github.com/dolfly/pigo v0.5.47-fix.1

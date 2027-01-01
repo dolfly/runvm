@@ -54,7 +54,7 @@ flowchart TB
 
 **H5 用子进程而不是同进程**:webframe 的 `Frame` 必须建在主 goroutine 上,`Run()` 会一直阻塞它——一个页面独占一个进程。而 MCP 服务器要长期存活并服务多个会话,两者无法共存于一个主线程。所以每个页面是一个 `runvm web-host` 子进程,父子之间走一行一个 JSON 的管道:控制流清晰,页面崩了也不会带走 MCP 服务器。
 
-**Pi 用进程内 pigo 而不是子进程**:Pi coding agent 的原版是长活的 Node 进程，但部署镜像里没有 Node/`pi` 运行时——所有 `pi_*` 都报 `spawn_failed`。所以 runvm 把 **pigo**（Pi 的 Go 重实现，`github.com/smallnest/pigo`）直接编译进二进制：一个 `pi_open` = 一个进程内的 `agent.Session`，既去掉了运行时依赖，又天然隔离了多个会话（各持一份状态，互不串话）。MCP 仍是唯一入口，pigo 只是又一个后端。
+**Pi 用进程内 pigo 而不是子进程**:Pi coding agent 的原版是长活的 Node 进程，但部署镜像里没有 Node/`pi` 运行时——所有 `pi_*` 都报 `spawn_failed`。所以 runvm 把 **pigo**（Pi 的 Go 重实现，`github.com/smallnest/pigo`，经 `replace` 指向 fork `dolfly/pigo v0.5.47-fix.1`）直接编译进二进制：一个 `pi_open` = 一个进程内的 `agent.Session`，既去掉了运行时依赖，又天然隔离了多个会话（各持一份状态，互不串话）。MCP 仍是唯一入口，pigo 只是又一个后端。
 
 **iOS 的 dylib 和 Android 的 `.so` 走同一个模拟器,但不是一个后端**。分流点是**容器格式**而不是扩展名或调用方的意图:golem 自己按魔数选人格(`loader.Sniff`),所以 runvm 只需要在 `android.Open` 之前看一眼——是 Mach-O 就不喂 bionic sysroot、不建 JNI 表,交给 golem 的 Darwin 人格。`android_open` 遇到 Mach-O 也会自动转到这条路上,返回 `ios-N` 会话。诚实的边界是"纯计算":dylib 自己定义的符号能跑;它从 libSystem / Objective-C 导入的东西(`malloc`、`objc_msgSend` …)没有实现,也没有宿主桩可注册(Darwin 的 `ReplaceFns` 还在 golem 的 `internal` 里)。这时分两种情形:直接 `ios_call` 这个符号会明确报「imported but has no implementation」;而 dylib 内部调它,拿到的是 golem 的乐观桩 0(包了 `strlen` 的函数返回 0 而不是长度)。`ios_imports` 读的是 `LC_SYMTAB` 加 bind 流 / chained fixups——也就是 loader 真正用来绑定的那些来源——`ios_open` 的 `system_libs` 则是 `LC_LOAD_DYLIB` 的字面声明。
 
