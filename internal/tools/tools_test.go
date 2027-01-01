@@ -312,6 +312,7 @@ func TestToolsRegistered(t *testing.T) {
 		"ios_open", "ios_symbols", "ios_imports", "ios_call", "ios_close",
 		"h5_open", "h5_eval", "h5_wait_for", "h5_console", "h5_screenshot", "h5_pdf", "h5_close",
 		"webbrain",
+		"pi_open", "pi_prompt", "pi_bash", "pi_wait", "pi_state", "pi_events", "pi_close",
 	}
 	have := map[string]bool{}
 	for _, tool := range srv.Tools() {

@@ -13,13 +13,14 @@ layout: page
    ▼
 runvm（MCP 服务，进程常驻）
    ├── internal/mcp       传输、进度、取消、资源、提示词（零依赖）
-   ├── internal/tools     24 个工具的参数校验与编排
+   ├── internal/tools     31 个工具的参数校验与编排
    ├── internal/session   会话注册表（泛型 + last_used）
    ├── internal/persist   会话台账 + 浏览器 profile（RUNVM_DATA_DIR）
    ├── internal/resources 可写资源存储（runvm://files/ 背后的磁盘根）
    ├── internal/android   golem 会话池 + ELF 导出表 + JNI 桩
    ├── internal/ios       golem 会话池 + Mach-O 符号表 / bind 流解析（无 JNI）
-   └── internal/h5        webframe 宿主（子进程）+ 平台截图
+   ├── internal/h5        webframe 宿主（子进程）+ 平台截图
+   └── internal/pi        Pi coding agent 宿主（子进程 JSONL RPC 适配层）
 ```
 
 ## 为什么 H5 要出进程
@@ -40,11 +41,11 @@ runvm web-host（子进程，主 goroutine = WebView 事件循环）
 
 ## 会话生命周期
 
-会话注册表是泛型的（`session.Store[T]`），三个后端共用同一套 id 分配、上限、空闲回收和 add/remove 钩子：
+会话注册表是泛型的（`session.Store[T]`），四个后端共用同一套 id 分配、上限、空闲回收和 add/remove 钩子：
 
-- **id**：`h5-N` / `android-N` / `ios-N`，进程内自增；启动时 `Restore()` 把计数器推过台账里已记录的最大号，避免重启后撞号。
+- **id**：`h5-N` / `android-N` / `ios-N` / `pi-N`，进程内自增；启动时 `Restore()` 把计数器推过台账里已记录的最大号，避免重启后撞号。
 - **上限**：`RUNVM_MAX_SESSIONS`（默认 8）是所有后端活跃会话的总数，超了报 `too many sessions`。
-- **空闲回收**：后台 reaper 按 `last_used` 扫，`RUNVM_IDLE_TIMEOUT`（默认 30m）到点就关；h5 还会即时发现宿主进程退出并出栈。两者都记进 `reclaimed`，`runvm_status` 能看到“为什么这个会话不见了”。
+- **空闲回收**：后台 reaper 按 `last_used` 扫，`RUNVM_IDLE_TIMEOUT`（默认 30m）到点就关；h5 和 pi 还会即时发现宿主进程退出并出栈。两者都记进 `reclaimed`，`runvm_status` 能看到“为什么这个会话不见了”。
 - **落盘**：钩子把活跃集同步进 `RUNVM_DATA_DIR/sessions.json`（0600，临时文件 + rename）。台账是**记录不是句柄**：进程被 `kill -9` 后重启，`persistence.sessions` 把记录分成 `restored`（同 id 已重新活过来）和 `stale`（只剩记录，附 `reason` 与 `reopen` 参数），从不把 `stale` 当成 `restored`。优雅退出（`SIGTERM`）走 `Shutdown()` 而不是 `CloseAll()`：它只关会话、**不重写台账**，所以 `docker restart` 与 `kill -9` 看到的内容一致，id 计数器也不会从 `h5-1` 重来。
 - **浏览器 profile**：`h5_open {"ephemeral": false, "profile": "name"}` 把 cookie/localStorage 落到 `profiles/name/`（0700），平台重定向见 `internal/persist/profile.go`（Linux `XDG_DATA_HOME`、Windows `APPDATA`、macOS `HOME`）。`ephemeral: true` 永远优先，profile 会被丢弃并在结果里报 `profile_ignored`。
 
@@ -59,6 +60,28 @@ runvm web-host（子进程，主 goroutine = WebView 事件循环）
 **页面 → 模型**：`console.log` / 异常 / `webframe.exit` → 注入的 hooks → Go 回调 → JSONL 一行 → 父进程环形缓冲（上限 500 行）→ `h5_console` 取走。
 
 **模型 → 页面**：`h5_eval` 分配 id、挂 pending、写一行 → 子进程 `Frame.Eval` → 回调带回结果 → 父进程按 id 唤醒等待者。三条退出路径都覆盖：结果、页面关闭、超时。
+
+## Pi 适配层（JSONL RPC）
+
+Pi coding agent 与 h5 同构：**一个会话 = 一个子进程**，父子之间走一行一个 JSON 的管道。区别只在协议——h5 的 web-host 协议是 runvm 自己定的，Pi 的 RPC 是 Pi 自己的（`pi --mode rpc`，命令进、`response` / 会话事件出，行以 LF 分隔）。适配层只把 runvm 需要的记录建模出来，其余事件按原样进有界缓冲。
+
+```
+runvm（主进程）
+  │ stdin：{"id":"prompt-3","type":"prompt","message":…}\n
+  ▼
+pi --mode rpc --no-session（子进程，运行在 cwd 指向的 worktree）
+  │ stdout：{"type":"response","id":"prompt-3",…} + agent_start / message_* / agent_settled …
+  ▼
+runvm 按 id 唤醒等待者；agent_settled 推进 settle 代数；里程碑事件进环形缓冲（上限 500）
+```
+
+三个设计点对应三条验收：
+
+- **并发不串话**：每个 `pi.Session` 持有自己的 `pending`（id → chan）、自己的 stdin 写锁、自己的 readLoop。两个会话就是两个管道，命令按 id 关联到各自的等待者；单元测试用两根真实 pipe 交错发 25 轮命令，断言 A 的回只落在 A、B 的回只落在 B。
+- **稳定错误码**：失败只从固定集合里出——`spawn_failed`（进程起不来）、`not_ready`（起了但 get_state 探活失败）、`closed`（已关或回前退出）、`write_failed`、`command_failed`（`success:false`）、`parse_failed`、`timeout`。`bash` 的非零退出码是**数据不是异常**（`exit_code` 字段），与 h5 的 `isError` 语义一致。
+- **worktree 从零可复现**：`pi_open {"cwd": <worktree>}` 启动即探活（一次 get_state 往返，失败立刻报 `not_ready` 并回收费），不假等。见 `examples/pi/README.md`。
+
+Pi 会话像 android/ios 一样是**不可复原**的：子进程随服务终止，台账只留记录 + `target`（worktree 路径），`stale` 原因写明「pi agent process is never persisted; call pi_open with cwd …」。
 
 ## 两个 fork
 

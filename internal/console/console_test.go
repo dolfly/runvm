@@ -374,12 +374,12 @@ func TestDebugCatalogAndSchemaLint(t *testing.T) {
 
 	_, catalog := doReq(t, http.MethodGet, ts.URL+"/api/debug/catalog", cookie, nil, "")
 	toolsList := catalog["tools"].([]any)
-	if len(toolsList) != 24 {
-		t.Fatalf("tools = %d, want 24", len(toolsList))
+	if len(toolsList) != 31 {
+		t.Fatalf("tools = %d, want 31", len(toolsList))
 	}
 	// Every tool is callable now; `mutating` is derived from the tool's policy
-	// declaration (non-zero Action or Axis). The split is stable: the 16
-	// state-changing tools need confirmation, the 8 read-only ones do not.
+	// declaration (non-zero Action or Axis). The split is stable: the 20
+	// state-changing tools need confirmation, the 11 read-only ones do not.
 	readOnly := map[string]bool{
 		"runvm_status":       true,
 		"ios_symbols":        true,
@@ -389,6 +389,9 @@ func TestDebugCatalogAndSchemaLint(t *testing.T) {
 		"h5_console":         true,
 		"h5_screenshot":      true,
 		"h5_pdf":             true,
+		"pi_wait":            true,
+		"pi_state":           true,
+		"pi_events":          true,
 	}
 	mutatingCount, readOnlyCount := 0, 0
 	for _, item := range toolsList {
@@ -410,8 +413,8 @@ func TestDebugCatalogAndSchemaLint(t *testing.T) {
 			}
 		}
 	}
-	if mutatingCount != 16 || readOnlyCount != 8 {
-		t.Errorf("tools split = %d mutating / %d read-only, want 16/8", mutatingCount, readOnlyCount)
+	if mutatingCount != 20 || readOnlyCount != 11 {
+		t.Errorf("tools split = %d mutating / %d read-only, want 20/11", mutatingCount, readOnlyCount)
 	}
 	if kinds := catalog["resource_kinds"].([]any); len(kinds) != 5 {
 		t.Fatalf("resource_kinds = %d, want 5", len(kinds))

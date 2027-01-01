@@ -155,6 +155,27 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 
 **batch 的 ref 边界**：`batch` 只适用于**同一屏内的多步动作**（填表、连点、连续输入）。跨页导航后 `ref_id` 失效，必须分次调用、每次重新读树——batch 不会替你在页间导航或自动重读。含控制步的 batch 会在整批 eval 前先过同一道结构守卫；`snapshot_at_end` 的批内快照会刷新守卫基线；批内不挂 element 级可操作性守卫（该守卫只作用于单次面向 `ref_id` 的动作）。
 
+## Pi（coding agent 适配层）
+
+`pi_*` 工具把 Pi coding agent 作为长活子进程驱动（`pi --mode rpc`），一个会话一个进程。MCP 仍是唯一入口，Pi 只是又一个后端。
+
+| 工具 | 关键参数 | 作用 |
+|---|---|---|
+| `pi_open` | `cwd`、`model`、`provider`、`name`、`session_dir`、`no_session`、`env` | 起一个 agent 子进程，返回会话 id（启动即探活） |
+| `pi_prompt` | `session`、`message`、`streaming_behavior`、`wait` | 发提示词，返回 `started`/`queued`/`handled`；`wait:true` 则等到 `agent_settled` 并带回最后文本 |
+| `pi_bash` | `session`、`command`、`exclude_from_context` | 经 Pi 自己的 bash 工具跑命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
+| `pi_wait` | `session`、`timeout_ms` | 阻塞到 agent settle（没有更多自主工作） |
+| `pi_state` | `session` | 当前队列 / 活动轮次 / 空闲态（get_state） |
+| `pi_events` | `session`、`clear` | 取回里程碑事件（agent 生命周期、轮次、工具运行、settle）并清缓冲 |
+| `pi_close` | `session` | 关会话、停子进程（幂等） |
+
+要点：
+
+- **默认一次性**：`no_session` 默认 `true`（`--no-session`），会话即用即丢；传 `no_session:false` 必须带 `session_dir`，否则报错而不是偷偷写进 Pi 默认目录。
+- **worktree**：`cwd` 指向一个 git worktree，agent 就在那个 checkout 里读写，`pi_bash` 的 `exit_code` 非零是数据不是异常。
+- **长轮次**：`pi_prompt` 立即被接受、agent 异步推进；单次工具调用受全局 120 秒上限，长任务用 `wait:false` + 轮询 `pi_wait`/`pi_state`（会话在后台继续跑，不会因一次调用超时而丢）。
+- **错误码稳定**：失败从 `spawn_failed` / `not_ready` / `closed` / `write_failed` / `command_failed` / `parse_failed` / `timeout` 中出，不吞异常、不伪成功。
+- **进程退出即出栈**：pi 子进程退出会被即时从注册表移除并释放配额（`reclaimed` 记 `dead`），与 h5 一致；服务重启后台账只留记录，`stale` 原因附 `target`。
 
 ## 资源
 
