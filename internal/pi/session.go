@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os/exec"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/dolfly/runvm/internal/reaper"
 	"github.com/smallnest/pigo/agent"
 )
 
@@ -323,20 +325,52 @@ func (s *Session) Bash(ctx context.Context, command string) (BashResult, error) 
 	}
 	s.touch()
 
+	// Route the child through the reaper. In the real binary main installs a
+	// SIGCHLD loop that reaps every child with wait4(-1); a bare cmd.Run() or
+	// cmd.Wait() would race it for the same child and intermittently report
+	// "waitid: no child processes" under concurrency. Start is idempotent, so
+	// calling it here is a no-op when main already started it, and makes Bash
+	// correct in a test process (which never calls Start).
+	reaper.Start()
+
 	cmd := shellCmd(command)
 	cmd.Dir = s.cwd
-	var out cappedBuffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return BashResult{}, errf(CodeCommandFailed, "pi_bash", "stdout pipe: %v", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		return BashResult{}, errf(CodeCommandFailed, "pi_bash", "stderr pipe: %v", err)
+	}
 
-	err := cmd.Run()
-	res := BashResult{Output: out.String(), Truncated: out.truncated}
+	if _, err := reaper.StartCmd(cmd); err != nil {
+		return BashResult{}, errf(CodeCommandFailed, "pi_bash", "%v", err)
+	}
+
+	// Drain stdout and stderr concurrently into one capped buffer. Both must
+	// be read, otherwise a chatty stderr fills its pipe and the child blocks
+	// while stdout is still being read.
+	var out cappedBuffer
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); _, _ = io.Copy(&out, stdout) }()
+	go func() { defer wg.Done(); _, _ = io.Copy(&out, stderr) }()
+	wg.Wait()
+
+	err = reaper.Wait(cmd)
+	res := BashResult{Output: out.String(), Truncated: out.Truncated()}
 	if err == nil {
 		return res, nil
 	}
-	var ee *exec.ExitError
+	var ee *reaper.ExitError
 	if errors.As(err, &ee) {
-		res.ExitCode = ee.ExitCode()
+		if ee.Signal != nil {
+			// Killed by a signal, not a normal exit: report as a failure
+			// rather than fabricating an exit code.
+			return BashResult{}, errf(CodeCommandFailed, "pi_bash", "%v", err)
+		}
+		res.ExitCode = ee.Code
 		return res, nil
 	}
 	// Not an exit error: the shell was killed by the caller's deadline, or it
@@ -478,12 +512,16 @@ func shellCmd(command string) *exec.Cmd {
 }
 
 // cappedBuffer caps total output at maxBashOutput and flags the truncation.
+// Writes come from two drainers (stdout and stderr), so it is mutex-guarded.
 type cappedBuffer struct {
+	mu        sync.Mutex
 	buf       bytes.Buffer
 	truncated bool
 }
 
 func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.buf.Len() >= maxBashOutput {
 		c.truncated = true
 		return len(p), nil
@@ -497,4 +535,14 @@ func (c *cappedBuffer) Write(p []byte) (int, error) {
 	return c.buf.Write(p)
 }
 
-func (c *cappedBuffer) String() string { return c.buf.String() }
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+
+func (c *cappedBuffer) Truncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.truncated
+}

@@ -175,6 +175,7 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 - **自定义端点**：默认模型 `openrouter/free`；传 `base_url` + `protocol`（`openai` 或 `anthropic`）指向自建端点，`api_key` 覆盖 provider 的环境变量（不落日志）。
 - **长轮次**：`pi_prompt` 立即被接受、agent 异步推进（`started`/`queued`，FIFO 派发）；单次工具调用受全局 120 秒上限，长任务用 `wait:false` + 轮询 `pi_wait`/`pi_state`（会话在后台继续跑，不会因一次调用超时而丢）。
 - **错误码稳定**：失败从 `spawn_failed` / `closed` / `command_failed` / `timeout` 中出，不吞异常、不伪成功；pigo 内部 panic 转 `command_failed`。
+- **子进程收割**：`pi_bash` 的 shell 子进程走 `reaper`（裸 `cmd.Run()` 会与 runvm 的 SIGCHLD 收割循环抢子进程、并发下间歇报 `waitid: no child processes`）。已知限制：pigo 内建 agent bash 工具（模型在 `pi_prompt` 里自主跑 bash 时触发）仍是裸 `exec.CommandContext`+`Wait`，依赖层未修；要跑命令请优先用显式 `pi_bash`。
 - **无进程退出即出栈**：pi 是进程内 agent，没有宿主进程可崩；会话靠 `pi_close` 或空闲回收关闭，服务重启后台账只留记录，`stale` 原因附 `target`。
 
 ## 资源

@@ -69,7 +69,7 @@ Pi coding agent 不走子进程：runvm 把 **pigo**（Pi 的 Go 重实现，`gi
 runvm（主进程，MCP 读循环 + 每请求一个 goroutine）
   └── pi.Session ── agent.Session（pigo，进程内）
         ├── Prompt / PromptWait → StreamEvents → 里程碑事件进环形缓冲（上限 500）
-        └── Bash（sh -c / cmd /C，跑在 cwd）→ output / exit_code / truncated
+        └── Bash（sh -c / cmd /C，跑在 cwd）→ reaper → output / exit_code / truncated
 ```
 
 三个设计点对应三条验收：
@@ -77,6 +77,8 @@ runvm（主进程，MCP 读循环 + 每请求一个 goroutine）
 - **并发不串话**：一个 `pi.Session` 只装一个 `agent.Session`（pigo 的 Session 不是并发安全的），所有 Prompt/Bash/Close 经内部锁串行；prompt 按 FIFO 票据派发（`queued` 一定排在已提交的 prompt 之后），`StreamEvents` 在后台 goroutine 跑、MCP 调用立即返回。两个会话就是两个实例，事件缓冲、last_text、settle 代数各自独立；单测用两个会话交错跑 `pi_bash`、并让两个会话并发 `PromptWait` 指向同一个回声服务，断言各自的回文互不串。
 - **稳定错误码**：失败只从固定集合里出——`spawn_failed`（会话建不起来：目录不存在 / 模型或 provider 解析失败）、`closed`（已关或回前退出）、`command_failed`（模型/provider 报错，原文保留）、`timeout`。`bash` 的非零退出码是**数据不是异常**（`exit_code` 字段），与 h5 的 `isError` 语义一致；pigo 内部 panic 会被 recover 转成 `command_failed`，不带倒整个服务。
 - **worktree 从零可复现**：`pi_open {"cwd": <worktree>}` 启动即校验（目录存在、模型/provider 可解析），不假等。见 `examples/pi/README.md`。
+
+**子进程收割**：`pi_bash` 的 shell 子进程必须走 `reaper.StartCmd`/`reaper.Wait`（runvm 主进程装了 SIGCHLD + `wait4(-1)` 收割循环，裸 `cmd.Run()`/`cmd.Wait()` 会与它抢同一个子进程、并发下间歇报 `waitid: no child processes`）。stdout/stderr 走两条 `StdoutPipe` 并发 drain（否则 stderr 写满管道会死锁）。**已知限制**：pigo 内建 agent bash 工具（模型在 `pi_prompt` 内自主跑 bash 时触发）仍用裸 `exec.CommandContext`+`Wait`，同样会与 reaper 竞争——这是 pigo 上游的依赖层问题；runvm 侧修好的只有 `pi_bash` 工具面，内建 bash 的并发子进程场景建议改走显式 `pi_bash`，或待上游修复（fork/替换依赖）。
 
 Pi 会话像 android/ios 一样是**不可复原**的：agent 状态在进程内，随服务终止，台账只留记录 + `target`（worktree 路径），`stale` 原因写明「pi agent is in-process and never persisted; call pi_open with cwd …」。
 

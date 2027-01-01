@@ -243,6 +243,45 @@ func TestConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 	}
 }
 
+// TestConcurrentBashNoReaperRace is the regression test for the DO-904 TO
+// report: Bash used a bare cmd.Run(), which raced the reaper's wait4(-1) loop
+// and intermittently returned "waitid: no child processes" under concurrency
+// (only in the real binary, on Unix, where the reaper runs). Many quick-exiting
+// commands fired at once hammer exactly that window; each must come back clean
+// with its own output.
+func TestConcurrentBashNoReaperRace(t *testing.T) {
+	sess := openTest(t, t.TempDir())
+	defer sess.Close()
+
+	const n = 100
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			cmd := fmt.Sprintf("echo t-%d", i)
+			res, err := sess.Bash(context.Background(), cmd)
+			if err != nil {
+				errs <- fmt.Errorf("bash %q: %w", cmd, err)
+				return
+			}
+			if res.ExitCode != 0 {
+				errs <- fmt.Errorf("bash %q exit_code = %d, want 0", cmd, res.ExitCode)
+				return
+			}
+			if got := strings.TrimSpace(res.Output); got != fmt.Sprintf("t-%d", i) {
+				errs <- fmt.Errorf("bash %q output = %q", cmd, got)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+}
+
 func TestCloseIsIdempotent(t *testing.T) {
 	sess := openTest(t, t.TempDir())
 	if err := sess.Close(); err != nil {

@@ -137,13 +137,14 @@ func (r *Reaper) reapAll() {
 }
 
 // exitError turns a wait status into the error os/exec's Wait would return:
-// nil for a clean exit, otherwise a message naming the signal or exit code.
+// nil for a clean exit, otherwise a typed *ExitError naming the signal or exit
+// code so callers can read the code without string matching.
 func exitError(status syscall.WaitStatus) error {
 	if status.Signaled() {
-		return fmt.Errorf("signal: %s", status.Signal())
+		return &ExitError{Signal: status.Signal()}
 	}
 	if code := status.ExitStatus(); code != 0 {
-		return fmt.Errorf("exit status %d", code)
+		return &ExitError{Code: code}
 	}
 	return nil
 }

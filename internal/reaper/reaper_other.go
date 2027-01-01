@@ -3,6 +3,7 @@
 package reaper
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 )
@@ -25,8 +26,20 @@ func (r *Reaper) StartCmd(cmd *exec.Cmd) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
-// Wait collects cmd's exit status.
-func (r *Reaper) Wait(cmd *exec.Cmd) error { return cmd.Wait() }
+// Wait collects cmd's exit status, normalizing os/exec's *exec.ExitError to
+// the cross-platform *ExitError so callers read the code the same way on
+// every OS.
+func (r *Reaper) Wait(cmd *exec.Cmd) error {
+	err := cmd.Wait()
+	if err == nil {
+		return nil
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return &ExitError{Code: ee.ExitCode()}
+	}
+	return err
+}
 
 // Run runs cmd to completion.
 func (r *Reaper) Run(cmd *exec.Cmd) error { return cmd.Run() }
