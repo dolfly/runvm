@@ -61,17 +61,17 @@ go run ./cmd/runvm selftest   # 平台冒烟：开页面、截图、确认不是
 
 ## 依赖与两个 fork
 
-`go.mod` 里有**一条 `replace`**：`tractor.dev/webframe => github.com/dolfly/webframe-fork`。
+`go.mod` 里有**一条 `replace`**：`tractor.dev/webframe => github.com/dolfly/webframe`。
 Go 会忽略依赖里的 `replace`，所以本模块必须重复一遍。链路是：
 
 ```
-runvm  →(replace)  dolfly/webframe-fork  →(require)  dolfly/glaze
+runvm  →(replace)  dolfly/webframe  →(require)  dolfly/glaze
 ```
 
 两个 fork 都按 **tag** 钉住，新增能力必须按顺序发版，否则 `go.mod` 解析不到：
 
 1. `dolfly/glaze`：在 `dist` 分支上改（该分支声明的模块路径是 `github.com/dolfly/glaze`），推 `dist`，打 tag。macOS 原生能力（`Snapshot` / `PrintPDF`）在这一层实现，测试用 `go test` 跑真实 WKWebView（`TestMain` 里注册 scenario）。
-2. `dolfly/webframe-fork`：`Frame` 的 glaze 字段是未导出的，新能力要在这一层透出（`Frame.Snapshot` / `Frame.PrintPDF`），升 glaze 版本、推 `main`、打 tag。
+2. `dolfly/webframe`（`dev` 分支）：`Frame` 的 glaze 字段是未导出的，新能力要在这一层透出（`Frame.Snapshot` / `Frame.PrintPDF`），升 glaze 版本、推 `dev`、打 tag。
 3. `runvm`：升 `go.mod` 的 `replace` 版本 + glaze 的 indirect 版本，然后才在 `internal/h5` 里用。
 
 不能只改一个仓库就宣称完成——中间那一层不改，能力就上不来。

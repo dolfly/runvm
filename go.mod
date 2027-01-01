@@ -59,7 +59,7 @@ require (
 // Frame.PrintPDF(), which reach the WKWebView capture and print routines in
 // github.com/dolfly/glaze. That module is required by its own path, so there
 // is no glaze replace here.
-replace tractor.dev/webframe => github.com/dolfly/webframe-fork v0.3.0
+replace tractor.dev/webframe => github.com/dolfly/webframe v0.2.1-fix.1
 
 // pigo fork adds a proc seam so its internal bash tool can route child
 // processes through runvm's reaper (see internal/pi/reaper_proc.go). Tag
