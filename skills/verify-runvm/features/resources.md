@@ -6,7 +6,7 @@
 
 - `upload` 把本机文件上传进 `runvm://files/`，返回 `uri/bytes/sha256/name`。
 - `write` 把文本或 base64 二进制写/覆盖到一个可写资源，返回同上。
-- `read-back` 经 `resources/read` 按 URI 读回，内容与 sha256 与写入一致。
+- `read-back` 经 `resources/read` 按 URI 读回，内容与写入一致（sha256 由本地重算比对）。
 - `namespace` `runvm://user/<路径>` 与旧 `runvm://files/<路径>` 等价；截图/PDF 另有 `runvm://resources/screenshot|pdf/<session>`。
 - `approval-gate` 写动作默认受审批门约束：无策略时返回 `approval_pending` + `approval_id`，重发带 `approval_id` 才执行。
 
@@ -21,12 +21,12 @@ Preconditions:
 
 - `runvm-mcp.sh start --policy allow` 已起（`allow` 让写动作一轮放行；测审批门则用 `--policy ask`）。
 
-- **写文本。** 跑 `runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"runvm_write","arguments":{"target":"verify/hello.txt","content":"runvm-verify-<RUN_ID>"}}}'`。`result.isError` 为假，返回 `uri`（`runvm://user/verify/hello.txt`）、`bytes`、`sha256`、`name`。
-- **读回。** 跑 `runvm-mcp.sh resource 'runvm://user/verify/hello.txt'`。`content[0].text` 等于写入内容，且响应含相同 `sha256`。
+- **写文本。** 跑 `runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"runvm_write","arguments":{"target":"verify/hello.txt","content":"runvm-verify-<RUN_ID>"}}}'`。`result.isError` 为假，返回 `uri`（`runvm://files/verify/hello.txt`，与 `runvm://user/verify/hello.txt` 同一命名空间）、`bytes`、`sha256`、`name`。
+- **读回。** 跑 `runvm-mcp.sh resource 'runvm://user/verify/hello.txt'`。`content[0].text` 等于写入内容；`resources/read` 响应不含 `sha256` 字段，用本地 `sha256sum` 重算与写响应对照。
 - **覆盖。** 再 `runvm_write` 同 `target` 不同 `content`。返回新 `sha256`；`resources/read` 读回新内容——证明覆盖不是追加。
 - **上传。** 造一个本地文件后 `tools/call runvm_upload`，参数 `{"path":"<本地绝对路径>"}`。返回 `bytes` 等于文件大小、`sha256` 与 `sha256sum` 一致。
 - **审批门（ask 档）。** `--policy ask` 下 `runvm_write` 返回 `approval_pending` + `approval_id` 且**不落盘**；把同一调用加 `"approval_id":"<id>"` 重发，这次执行并返回 `uri/sha256`。
-- **证明。** 把写/读回响应存 `artifacts/resources/write.json`、`read.json`、`overwrite.json`、`upload.json`；`write` 与 `read` 的 sha256 一致，`overwrite` 的 sha256 与前两者不同。
+- **证明。** 把写/读回响应存 `artifacts/resources/write.json`、`read.json`、`overwrite.json`、`upload.json`；写响应的 `sha256` 与本地 `sha256sum` 一致；`overwrite` 返回新 `sha256`（与前一次不同）。
 
 ## Gotchas
 
