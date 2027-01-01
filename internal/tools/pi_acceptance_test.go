@@ -76,6 +76,20 @@ func mustArgs(t *testing.T, v map[string]any) json.RawMessage {
 	return raw
 }
 
+// tempCwd makes a working directory for a fake child. It deliberately does
+// NOT use t.TempDir: on Windows a live (or just-exited) child process locks
+// its working directory, and t.TempDir's cleanup runs before the session
+// teardown registered by newAcceptanceSet, failing the test for a reason that
+// has nothing to do with behavior. The OS reaps the temp dir instead.
+func tempCwd(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "pi-acc-")
+	if err != nil {
+		t.Fatalf("mktemp: %v", err)
+	}
+	return dir
+}
+
 // fakeRecord mirrors the wire shape the child must parse/emit.
 type fakeRecord struct {
 	ID      string          `json:"id,omitempty"`
@@ -165,8 +179,8 @@ func TestTOPiConcurrentSessionsDoNotCrossTalk(t *testing.T) {
 	fakePiEnv(t, "echo")
 	set := newAcceptanceSet(t, Limits{})
 
-	dirA := t.TempDir()
-	dirB := t.TempDir()
+	dirA := tempCwd(t)
+	dirB := tempCwd(t)
 	sessA := openFakePi(t, set, dirA)
 	sessB := openFakePi(t, set, dirB)
 	if sessA == sessB {
@@ -211,7 +225,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 		fakePiEnv(t, "echo")
 		t.Setenv("RUNVM_PI_BIN", "/nonexistent/no-such-pi")
 		set := newAcceptanceSet(t, Limits{})
-		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": t.TempDir()}))
+		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": tempCwd(t)}))
 		if err == nil || !strings.Contains(err.Error(), "spawn_failed") {
 			t.Fatalf("pi_open with a missing binary = %v, want spawn_failed", err)
 		}
@@ -220,7 +234,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 	t.Run("not_ready", func(t *testing.T) {
 		fakePiEnv(t, "die") // child exits before answering the probe
 		set := newAcceptanceSet(t, Limits{})
-		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": t.TempDir()}))
+		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": tempCwd(t)}))
 		if err == nil || !strings.Contains(err.Error(), "not_ready") {
 			t.Fatalf("pi_open with a dying child = %v, want not_ready", err)
 		}
@@ -232,7 +246,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 	t.Run("command_failed keeps the child message", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		_, err := set.piPrompt(context.Background(), mustArgs(t, map[string]any{
 			"session": sess, "message": "errmodel",
 		}))
@@ -245,7 +259,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		fakePiEnv(t, "ready-only") // probe answers, then silence
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		_, err := set.piWait(context.Background(), mustArgs(t, map[string]any{
 			"session": sess, "timeout_ms": 100,
 		}))
@@ -257,7 +271,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 	t.Run("bash non-zero exit is data", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		res, err := set.piBash(context.Background(), mustArgs(t, map[string]any{
 			"session": sess, "command": "fail42",
 		}))
@@ -276,7 +290,7 @@ func TestTOPiErrorCodesSurfaceAtToolLayer(t *testing.T) {
 func TestTOPiToolValidationAndUnknownSession(t *testing.T) {
 	fakePiEnv(t, "echo")
 	set := newAcceptanceSet(t, Limits{})
-	sess := openFakePi(t, set, t.TempDir())
+	sess := openFakePi(t, set, tempCwd(t))
 
 	cases := []struct {
 		name string
@@ -339,7 +353,7 @@ func TestTOPiToolValidationAndUnknownSession(t *testing.T) {
 func TestTOPiPromptWaitReturnsSettledText(t *testing.T) {
 	fakePiEnv(t, "echo")
 	set := newAcceptanceSet(t, Limits{})
-	dir := t.TempDir()
+	dir := tempCwd(t)
 	sess := openFakePi(t, set, dir)
 
 	res, err := set.piPrompt(context.Background(), mustArgs(t, map[string]any{
@@ -363,8 +377,8 @@ func TestTOPiSessionLifecycle(t *testing.T) {
 	t.Run("quota counts pi sessions", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{MaxSessions: 1})
-		openFakePi(t, set, t.TempDir())
-		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": t.TempDir()}))
+		openFakePi(t, set, tempCwd(t))
+		_, err := set.piOpen(context.Background(), mustArgs(t, map[string]any{"cwd": tempCwd(t)}))
 		if err == nil || !strings.Contains(err.Error(), "session limit") ||
 			!strings.Contains(err.Error(), "pi_close") {
 			t.Fatalf("second pi_open at MaxSessions=1 = %v, want a session-limit error naming pi_close", err)
@@ -374,7 +388,7 @@ func TestTOPiSessionLifecycle(t *testing.T) {
 	t.Run("dead child is swept by the watcher", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		// Kill the child out from under the session: close its stdin so the
 		// fake child sees EOF and exits, the way an orderly pi shutdown ends.
 		s, _ := set.Pi.Get(sess)
@@ -392,7 +406,7 @@ func TestTOPiSessionLifecycle(t *testing.T) {
 	t.Run("close is exactly-once", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		raw := mustArgs(t, map[string]any{"session": sess})
 		if _, err := set.piClose(context.Background(), raw); err != nil {
 			t.Fatalf("first pi_close: %v", err)
@@ -408,7 +422,7 @@ func TestTOPiSessionLifecycle(t *testing.T) {
 	t.Run("close_all covers the pi backend", func(t *testing.T) {
 		fakePiEnv(t, "echo")
 		set := newAcceptanceSet(t, Limits{})
-		sess := openFakePi(t, set, t.TempDir())
+		sess := openFakePi(t, set, tempCwd(t))
 		res, err := set.closeAll(context.Background(), mustArgs(t, map[string]any{"backends": []string{"pi"}}))
 		if err != nil {
 			t.Fatalf("runvm_close_all(pi): %v", err)
@@ -425,7 +439,7 @@ func TestTOPiSessionLifecycle(t *testing.T) {
 func TestTOPiLedgerEntries(t *testing.T) {
 	fakePiEnv(t, "echo")
 	set := newAcceptanceSet(t, Limits{})
-	dir := t.TempDir()
+	dir := tempCwd(t)
 	sess := openFakePi(t, set, dir)
 
 	var found *struct {
@@ -459,7 +473,7 @@ func TestTOPiLedgerEntries(t *testing.T) {
 func TestTOPiEventsClearSemantics(t *testing.T) {
 	fakePiEnv(t, "echo")
 	set := newAcceptanceSet(t, Limits{})
-	sess := openFakePi(t, set, t.TempDir())
+	sess := openFakePi(t, set, tempCwd(t))
 
 	// One prompt emits an agent_settled milestone, which must be buffered.
 	if _, err := set.piPrompt(context.Background(), mustArgs(t, map[string]any{
