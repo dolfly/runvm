@@ -87,7 +87,7 @@ Pi 会话像 android/ios 一样是**不可复原**的：agent 状态在进程内
 | fork | 加了什么 | 为什么必须 fork |
 |---|---|---|
 | `dolfly/glaze` | `Snapshotter` 旁路接口 + macOS `takeSnapshotWithConfiguration:` | 上游没有截图 API |
-| `dolfly/webframe-fork` | `Frame.Snapshot()` | `Frame` 把 `glaze.WebView` 藏着 |
+| `dolfly/webframe` | `Frame.Snapshot()` / `Frame.PrintPDF()` | `Frame` 把 `glaze.WebView` 藏着 |
 | `dolfly/pigo` | 公开 `proc` 接缝（`Proc`/`ExitError`/`Default`），内建 bash 工具子进程可注入执行器 | 把 pigo 内建 bash 子进程也导到 runvm 的 reaper，规避 SIGCHLD 收割竞态 |
 
 `Snapshotter` **不是** `WebView` 的方法——加在接口上会让 Linux/Windows 后端编译不过。两者都按 tag 钉住，runvm 只保留一条 `replace`。
