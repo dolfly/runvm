@@ -162,8 +162,11 @@ func (s *Session) Prompt(message string) (string, error) {
 
 	s.touch()
 	go func() {
-		defer s.pending.Add(-1)
 		text, err := s.runTurn(ticket, s.runCtx, message)
+		// Decrement before finishRun so notifySettle fires only after pending
+		// reflects the finished turn; WaitForSettle's "already settled" check
+		// reads both under settleMu.
+		s.pending.Add(-1)
 		s.finishRun(text, err)
 	}()
 	if n == 1 {
@@ -184,12 +187,13 @@ func (s *Session) PromptWait(ctx context.Context, message string) (string, error
 	ticket := s.takeTicket()
 	s.pending.Add(1)
 	s.launchMu.Unlock()
-	defer s.pending.Add(-1)
 
 	s.touch()
 	rctx, cancel := mergeContext(s.runCtx, ctx)
 	defer cancel()
 	text, err := s.runTurn(ticket, rctx, message)
+	// Decrement before finishRun; see Prompt.
+	s.pending.Add(-1)
 	s.finishRun(text, err)
 	return text, err
 }
@@ -381,11 +385,22 @@ func (s *Session) Bash(ctx context.Context, command string) (BashResult, error) 
 	return BashResult{}, errf(CodeCommandFailed, "pi_bash", "%v", err)
 }
 
-// WaitForSettle blocks until the agent settles at least once more than it had
-// when this call started, ctx ends, or the session closes.
+// WaitForSettle blocks until the agent settles, ctx ends, or the session
+// closes. If a prompt has already settled and none is in flight, it returns
+// immediately rather than waiting for a settle that has already happened.
 func (s *Session) WaitForSettle(ctx context.Context) error {
 	for {
+		select {
+		case <-s.done:
+			return errf(CodeClosed, "pi_wait", "session closed before the agent settled")
+		default:
+		}
+
 		s.settleMu.Lock()
+		if s.settleGen > 0 && s.pending.Load() == 0 {
+			s.settleMu.Unlock()
+			return nil
+		}
 		start := s.settleGen
 		ch := s.settleCh
 		s.settleMu.Unlock()
