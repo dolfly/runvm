@@ -20,7 +20,8 @@ runvm（MCP 服务，进程常驻）
    ├── internal/android   golem 会话池 + ELF 导出表 + JNI 桩
    ├── internal/ios       golem 会话池 + Mach-O 符号表 / bind 流解析（无 JNI）
    ├── internal/h5        webframe 宿主（子进程）+ 平台截图
-   └── internal/pi        pigo 宿主（进程内 Go 版 Pi coding agent）
+   ├── internal/pi        pigo 宿主（进程内 Go 版 Pi coding agent）
+   └── internal/worktree  base ref 解析 / .worktreeinclude / 端口分配 + 探活
 ```
 
 ## 为什么 H5 要出进程
@@ -81,6 +82,10 @@ runvm（主进程，MCP 读循环 + 每请求一个 goroutine）
 **子进程收割**：`pi_bash` 的 shell 子进程必须走 `reaper.StartCmd`/`reaper.Wait`（runvm 主进程装了 SIGCHLD + `wait4(-1)` 收割循环，裸 `cmd.Run()`/`cmd.Wait()` 会与它抢同一个子进程、并发下间歇报 `waitid: no child processes`）。stdout/stderr 走两条 `StdoutPipe` 并发 drain（否则 stderr 写满管道会死锁）。pigo **内建 agent bash 工具**（模型在 `pi_prompt` 内自主跑 bash 时触发）走 fork 加的 `proc` 接缝：`dolfly/pigo` 的 `BashTool` 前台/后台子进程改经 `proc.Proc` 接口 `Start`/`Wait`，runvm 在 `internal/pi/reaper_proc.go` 的 `init()` 里把 `proc.Default` 换成 reaper 实现，因此内建 bash 同样走 `reaper.StartCmd`/`reaper.Wait`，不再与收割循环抢子进程。**仍用裸 `os/exec` 的残留路径**：`grep_ripgrep`、`verification`、git 快照 `FileSnapshotRecorder`——未接缝，多子进程活动下理论上有同类竞态，建议另开卡跟进。
 
 Pi 会话像 android/ios 一样是**不可复原**的：agent 状态在进程内，随服务终止，台账只留记录 + `target`（worktree 路径），`stale` 原因写明「pi agent is in-process and never persisted; call pi_open with cwd …」。
+
+## worktree 生命周期（Paseo 三件之二）
+
+`pi_open` 的 `cwd` 需要一个可复现的 worktree。`internal/worktree`（DO-911）搬了 Paseo 三条规则而不是它 3428 行的 `worktree.ts`：**base ref 解析**（不带限定的分支名先 `origin/<name>` 再 `refs/heads/<name>`，避免未推送提交漏进新 worktree）、**`.worktreeinclude` 复制**（只带「git 已忽略 + 未跟踪」且匹配的文件，符号链接/嵌套仓库报错回收）、**端口分配 + 探活**（OS 要空闲端口 + 每 3 秒 TCP 探活，渲染 `PASEO_*` 环境变量）。设计取舍与验收对照见 [worktree 生命周期](worktree.md)。本包是纯库，尚未接到 MCP 工具面。
 
 ## 三个 fork
 
