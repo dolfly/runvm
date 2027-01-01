@@ -1,397 +1,354 @@
 package pi
 
 import (
-	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
-	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/dolfly/runvm/internal/reaper"
+	"github.com/smallnest/pigo/agent"
 )
-
-// defaultReadyTimeout covers a cold pi start: spawning the node process and
-// answering one get_state round-trip.
-var defaultReadyTimeout = 15 * time.Second
-
-// defaultCommandTimeout bounds a single command round-trip. Most commands
-// answer immediately; the MCP tool layer also bounds every call at 120s.
-var defaultCommandTimeout = 120 * time.Second
-
-// closeGrace bounds the orderly shutdown window: close stdin, wait for the
-// child to finish pending work and exit, then escalate to SIGKILL.
-const closeGrace = 3 * time.Second
 
 // maxBufferedEvents bounds the event tail so a chatty agent cannot grow the
 // server's memory without bound.
 const maxBufferedEvents = 500
 
-// Options configures one pi child process.
+// maxBashOutput caps a single bash result so a command that dumps a huge file
+// cannot blow the server's memory; the tail is dropped and Truncated set.
+const maxBashOutput = 256 * 1024
+
+// Options configures one pigo agent session.
 type Options struct {
-	// Bin is the pi binary; empty means $RUNVM_PI_BIN, then "pi".
-	Bin string
-	// Cwd is the working directory the child runs in — typically a git
-	// worktree, so the agent operates on that checkout.
+	// Cwd is the working directory the agent is rooted at — typically a git
+	// worktree, so the agent operates on that checkout. It must exist.
 	Cwd string
-	// Env is merged over the parent environment.
-	Env map[string]string
-	// Model and Provider select the agent's model (--model / --provider).
+	// Model and Provider select the agent's model. Empty Model uses pigo's
+	// default ("openrouter/free"); Provider disambiguates an ambiguous model.
 	Model    string
 	Provider string
-	// Name sets the session display name (--name).
+	// BaseURL + Protocol point the session at a custom OpenAI- or
+	// Anthropic-compatible endpoint (Protocol is "openai" or "anthropic").
+	BaseURL  string
+	Protocol string
+	// APIKey overrides the provider's usual environment variable. Empty means
+	// "read the provider's env var" (e.g. ANTHROPIC_API_KEY). Keys are held by
+	// pigo's credential store and never logged.
+	APIKey string
+	// Name is a display-only label; pigo's embedded SDK has no session naming.
 	Name string
-	// SessionDir points --session-dir at a directory; empty means Pi's default.
-	SessionDir string
-	// NoSession starts the child with --no-session (ephemeral). runvm defaults
-	// this to true: sessions are throwaway by default, matching the rest of the
-	// backend family.
-	NoSession bool
-	// ReadyTimeout bounds the readiness probe; zero means defaultReadyTimeout.
-	ReadyTimeout time.Duration
 }
 
-// Session is one pi agent in a child process.
+// Session is one pigo agent rooted at a working directory. A pigo agent.Session
+// is not safe for concurrent use, so all Prompt, Bash and Close operations
+// serialize through an internal mutex; prompts run on a background goroutine
+// while the MCP call returns immediately.
 type Session struct {
-	cmd   *exec.Cmd
-	stdin io.WriteCloser
+	mu    sync.Mutex // serializes agent.StreamEvents and agent.Close
+	agent *agent.Session
 
-	cwd   string
-	model string
-	name  string
+	// Immutable after Open: snapshots taken so reads never touch the agent
+	// concurrently with a run.
+	cwd      string
+	model    string
+	provider string
+	tools    []string
+	name     string
 
 	lastUsed atomic.Int64
 	created  time.Time
 
-	mu      sync.Mutex
-	wmu     sync.Mutex // serializes stdin writes: one JSON record per line
-	seq     int64
-	pending map[string]*waiter
-	events  []Event
-	closed  bool
+	// launchMu guards closed and prompt registration against Close's
+	// cancel-and-wait, so no prompt can start after Close begins.
+	launchMu sync.Mutex
+	closed   atomic.Bool
+	done     chan struct{}
+
+	// runCtx is canceled by Close to interrupt an in-flight agent run.
+	runCtx context.Context
+	cancel context.CancelFunc
+
+	// pending counts queued-or-running prompts; it drives the busy flag and the
+	// started/queued disposition.
+	pending atomic.Int64
+
+	// dispatch hands prompts FIFO tickets so a "queued" prompt runs after every
+	// prompt submitted before it — goroutine scheduling alone does not guarantee
+	// submission order. StreamEvents itself still runs under mu.
+	dispMu   sync.Mutex
+	dispCond *sync.Cond
+	dispNext int64 // next ticket to hand out
+	dispNow  int64 // ticket whose turn it is
+
+	lastMu   sync.Mutex
+	lastText string
+	lastErr  error
+
+	eventsMu sync.Mutex
+	events   []Event
 
 	settleMu  sync.Mutex
 	settleGen int64
 	settleCh  chan struct{}
-
-	doneOnce sync.Once
-	done     chan struct{}
 }
 
-// waiter is one outstanding command: the channel its reply lands on, and which
-// command it was, so the error message names it.
-type waiter struct {
-	op string
-	ch chan reply
-}
-
-// reply is the result of one command round-trip.
-type reply struct {
-	data json.RawMessage
-	err  error
-}
-
-// BashResult is the decoded data of a successful bash command.
-type BashResult struct {
-	Output    string `json:"output"`
-	ExitCode  int    `json:"exitCode"`
-	Cancelled bool   `json:"cancelled"`
-	Truncated bool   `json:"truncated"`
-}
-
-// Open spawns a pi child and waits until it answers a get_state probe, so a
-// missing binary or a child that fails before speaking JSONL is reported here
-// rather than on the first prompt.
+// Open builds a pigo session and validates its configuration up front, so a
+// missing working directory, an unknown model/provider, or an invalid option
+// is reported here rather than on the first prompt. No network call is made:
+// the provider is contacted only by Prompt / PromptWait.
 func Open(opts Options) (*Session, error) {
-	bin := opts.Bin
-	if bin == "" {
-		bin = os.Getenv("RUNVM_PI_BIN")
-	}
-	if bin == "" {
-		bin = "pi"
-	}
-
-	args := []string{"--mode", "rpc"}
-	if opts.NoSession {
-		args = append(args, "--no-session")
+	var aos []agent.Option
+	if opts.Cwd != "" {
+		aos = append(aos, agent.WithWorkingDir(opts.Cwd))
 	}
 	if opts.Model != "" {
-		args = append(args, "--model", opts.Model)
+		aos = append(aos, agent.WithModel(opts.Model))
 	}
 	if opts.Provider != "" {
-		args = append(args, "--provider", opts.Provider)
+		aos = append(aos, agent.WithProvider(opts.Provider))
 	}
-	if opts.Name != "" {
-		args = append(args, "--name", opts.Name)
+	if opts.BaseURL != "" {
+		aos = append(aos, agent.WithBaseURL(opts.BaseURL))
+		if opts.Protocol != "" {
+			aos = append(aos, agent.WithProtocol(opts.Protocol))
+		}
 	}
-	if opts.SessionDir != "" {
-		args = append(args, "--session-dir", opts.SessionDir)
+	if opts.APIKey != "" {
+		aos = append(aos, agent.WithAPIKey(opts.APIKey))
 	}
-
-	cmd := exec.Command(bin, args...)
-	if opts.Cwd != "" {
-		cmd.Dir = opts.Cwd
-	}
-	cmd.Env = os.Environ()
-	for k, v := range opts.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
-
-	stdin, err := cmd.StdinPipe()
+	ag, err := agent.New(aos...)
 	if err != nil {
-		return nil, errf(CodeSpawnFailed, "pi_open", "stdin pipe: %v", err)
+		return nil, errf(CodeSpawnFailed, "pi_open", "%v", err)
 	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, errf(CodeSpawnFailed, "pi_open", "stdout pipe: %v", err)
-	}
-	// The child's stderr is diagnostics (extensions, provider logs), not
-	// protocol, so it goes straight to ours.
-	cmd.Stderr = os.Stderr
-
-	if _, err := reaper.StartCmd(cmd); err != nil {
-		return nil, errf(CodeSpawnFailed, "pi_open", "start pi: %v", err)
-	}
-
-	readyTimeout := opts.ReadyTimeout
-	if readyTimeout <= 0 {
-		readyTimeout = defaultReadyTimeout
-	}
-
+	runCtx, cancel := context.WithCancel(context.Background())
 	s := &Session{
-		cmd:      cmd,
-		stdin:    stdin,
-		cwd:      opts.Cwd,
-		model:    opts.Model,
+		agent:    ag,
+		cwd:      ag.WorkingDir(),
+		model:    ag.Model(),
+		provider: ag.Provider(),
+		tools:    ag.ToolNames(),
 		name:     opts.Name,
 		created:  time.Now(),
-		pending:  map[string]*waiter{},
-		settleCh: make(chan struct{}),
 		done:     make(chan struct{}),
+		runCtx:   runCtx,
+		cancel:   cancel,
+		settleCh: make(chan struct{}),
 	}
+	s.dispCond = sync.NewCond(&s.dispMu)
 	// Create-time touch matters: an untouched session reads as "idle since
-	// 1970" and the reaper would close it before its first call.
+	// 1970" and the idle reaper would close it before its first call.
 	s.touch()
-	go s.readLoop(stdout)
-
-	// Readiness: one get_state round-trip proves the child is up and speaks
-	// JSONL. If it fails, tear down and report why the session never lived.
-	if _, err := s.getState(readyTimeout); err != nil {
-		_ = s.Close()
-		return nil, &Error{Code: CodeNotReady, Op: "pi_open", Err: err}
-	}
 	return s, nil
 }
 
-func (s *Session) readLoop(r io.Reader) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for sc.Scan() {
-		line := sc.Bytes()
-		var rec record
-		if err := json.Unmarshal(line, &rec); err != nil {
-			// A line that is not JSON cannot be correlated; skip it rather
-			// than kill the session. Pi never emits malformed lines itself, so
-			// this only guards against a broken or replaced child.
-			continue
+// Prompt launches a prompt in the background and returns its disposition:
+// "started" (no other turn was in flight) or "queued" (a turn is already
+// running; this one runs after it). Observe the run through pi_wait, pi_state
+// and pi_events; read its final text with PromptWait.
+func (s *Session) Prompt(message string) (string, error) {
+	s.launchMu.Lock()
+	if s.closed.Load() {
+		s.launchMu.Unlock()
+		return "", errf(CodeClosed, "pi_prompt", "session is closed")
+	}
+	ticket := s.takeTicket()
+	n := s.pending.Add(1)
+	s.launchMu.Unlock()
+
+	s.touch()
+	go func() {
+		defer s.pending.Add(-1)
+		text, err := s.runTurn(ticket, s.runCtx, message)
+		s.finishRun(text, err)
+	}()
+	if n == 1 {
+		return "started", nil
+	}
+	return "queued", nil
+}
+
+// PromptWait runs a prompt to completion and returns the agent's final text.
+// It serializes with any in-flight prompt on the same session, and honors both
+// ctx (the caller's deadline) and Close (which interrupts the run).
+func (s *Session) PromptWait(ctx context.Context, message string) (string, error) {
+	s.launchMu.Lock()
+	if s.closed.Load() {
+		s.launchMu.Unlock()
+		return "", errf(CodeClosed, "pi_prompt", "session is closed")
+	}
+	ticket := s.takeTicket()
+	s.pending.Add(1)
+	s.launchMu.Unlock()
+	defer s.pending.Add(-1)
+
+	s.touch()
+	rctx, cancel := mergeContext(s.runCtx, ctx)
+	defer cancel()
+	text, err := s.runTurn(ticket, rctx, message)
+	s.finishRun(text, err)
+	return text, err
+}
+
+// takeTicket reserves the next FIFO dispatch slot for a prompt.
+func (s *Session) takeTicket() int64 {
+	s.dispMu.Lock()
+	t := s.dispNext
+	s.dispNext++
+	s.dispMu.Unlock()
+	return t
+}
+
+// runTurn waits for its FIFO ticket, runs one agent turn under mu, then
+// advances the ticket so the next prompt in submission order can start.
+func (s *Session) runTurn(ticket int64, ctx context.Context, message string) (string, error) {
+	s.dispMu.Lock()
+	for ticket != s.dispNow {
+		s.dispCond.Wait()
+	}
+	s.dispMu.Unlock()
+
+	defer func() {
+		s.dispMu.Lock()
+		s.dispNow++
+		s.dispCond.Broadcast()
+		s.dispMu.Unlock()
+	}()
+
+	return s.runSafe(ctx, message)
+}
+
+// runSafe runs one agent turn, converting a panic in pigo's internals into a
+// coded error so a bug in one session's run cannot take down the whole server.
+func (s *Session) runSafe(ctx context.Context, message string) (text string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			text, err = "", errf(CodeCommandFailed, "pi_prompt", "agent panic: %v", r)
 		}
-		s.handleRecord(rec, line)
-	}
-	s.doneOnce.Do(func() { close(s.done) })
+	}()
+	return s.run(ctx, message)
 }
 
-func (s *Session) handleRecord(rec record, raw []byte) {
-	if rec.Type == "response" {
-		s.deliverResponse(rec)
-		return
-	}
-	if rec.Type == "agent_settled" {
-		s.notifySettle()
-	}
-	s.bufferEvent(rec, raw)
-}
-
-// deliverResponse wakes the waiter for the command this response answers.
-// Responses without an id (a parse error on our own malformed input) and
-// responses for commands nobody is waiting on any more are dropped.
-func (s *Session) deliverResponse(rec record) {
-	s.mu.Lock()
-	w, ok := s.pending[rec.ID]
-	if ok {
-		delete(s.pending, rec.ID)
-	}
-	s.mu.Unlock()
-	if !ok {
-		return
-	}
-	if rec.Success {
-		w.ch <- reply{data: rec.Data}
-		return
-	}
-	msg := rec.Error
-	if msg == "" {
-		msg = "command failed"
-	}
-	w.ch <- reply{err: errf(CodeCommandFailed, w.op, "%s", msg)}
-}
-
-// bufferEvent appends a milestone event to the bounded tail.
-func (s *Session) bufferEvent(rec record, raw []byte) {
-	if !bufferable(rec) {
-		return
-	}
+// run executes one StreamEvents turn under s.mu. The closed re-check after
+// acquiring the mutex closes the race where Close marks the session closed
+// while a prompt is still waiting for its turn.
+func (s *Session) run(ctx context.Context, message string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.events = append(s.events, Event{Type: rec.Type, Raw: append([]byte(nil), raw...)})
-	if len(s.events) > maxBufferedEvents {
-		s.events = s.events[len(s.events)-maxBufferedEvents:]
+	if s.closed.Load() {
+		return "", errf(CodeClosed, "pi_prompt", "session is closed")
+	}
+	text, err := s.agent.StreamEvents(ctx, message, s.onEvent)
+	return mapRunErr(text, err)
+}
+
+// mapRunErr turns pigo's run error into a stable code. Canceled means the
+// session closed mid-turn; deadline means the caller's timeout fired; anything
+// else is a model/provider failure whose text is preserved.
+func mapRunErr(text string, err error) (string, error) {
+	if err == nil {
+		return text, nil
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return text, errf(CodeClosed, "pi_prompt", "session closed")
+	case errors.Is(err, context.DeadlineExceeded):
+		return text, errf(CodeTimeout, "pi_prompt", "timed out")
+	default:
+		return text, errf(CodeCommandFailed, "pi_prompt", "%v", err)
 	}
 }
 
-// notifySettle advances the settle generation and wakes every waiter blocking
-// on WaitForSettle. The channel is closed and replaced under the lock, so a
-// waiter that missed this settle cannot deadlock on a stale channel: it either
-// wakes on the closed channel and re-checks the generation, or it re-reads the
-// fresh channel and waits for the next settle.
-func (s *Session) notifySettle() {
-	s.settleMu.Lock()
-	s.settleGen++
-	close(s.settleCh)
-	s.settleCh = make(chan struct{})
-	s.settleMu.Unlock()
+// finishRun records a run's outcome: the last text and error, a settle
+// milestone (and an error milestone on failure), and wakes pi_wait waiters.
+func (s *Session) finishRun(text string, err error) {
+	s.lastMu.Lock()
+	s.lastText = text
+	s.lastErr = err
+	s.lastMu.Unlock()
+	if err != nil {
+		s.bufferEvent(Event{Type: "agent_error", Error: err.Error()})
+	}
+	s.bufferEvent(Event{Type: "agent_settled"})
+	s.notifySettle()
 }
 
-// send writes one command and waits for its correlated response.
-func (s *Session) send(op string, req request, timeout time.Duration) (reply, error) {
-	if timeout <= 0 {
-		timeout = defaultCommandTimeout
+// onEvent buffers a pigo milestone event; deltas are dropped.
+func (s *Session) onEvent(ev agent.Event) {
+	e := toEvent(ev)
+	if e == nil {
+		return
+	}
+	s.bufferEvent(*e)
+}
+
+// toEvent maps a pigo SDK event onto the pi Event vocabulary. Streaming deltas
+// (message/thinking text, partial tool output) map to nil and are dropped.
+func toEvent(ev agent.Event) *Event {
+	switch v := ev.(type) {
+	case agent.MessageEndEvent:
+		return &Event{Type: "message_end", Text: v.Text}
+	case agent.ToolExecutionStartEvent:
+		return &Event{Type: "tool_execution_start", Tool: v.ToolName, Args: v.Arguments}
+	case agent.ToolExecutionEndEvent:
+		return &Event{Type: "tool_execution_end", Tool: v.ToolName, IsError: v.IsError, Result: toolResultSummary(v.Result)}
+	case agent.UsageEvent:
+		return &Event{Type: "usage", InputTokens: v.Usage.InputTokens, OutputTokens: v.Usage.OutputTokens}
+	}
+	return nil
+}
+
+// toolResultSummary condenses a tool result to one short text block for the
+// event buffer.
+func toolResultSummary(r agent.ToolResult) string {
+	for _, c := range r.Content {
+		if c.Type == agent.ToolResultContentText && c.Text != "" {
+			const cap = 500
+			if len(c.Text) > cap {
+				return c.Text[:cap] + "…"
+			}
+			return c.Text
+		}
+	}
+	return ""
+}
+
+// Bash runs a shell command in the session's working directory and returns its
+// output and exit code. A non-zero exit code is data, not an error.
+func (s *Session) Bash(ctx context.Context, command string) (BashResult, error) {
+	if s.closed.Load() {
+		return BashResult{}, errf(CodeClosed, "pi_bash", "session is closed")
 	}
 	s.touch()
 
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return reply{}, errf(CodeClosed, op, "session is closed")
-	}
-	s.seq++
-	id := fmt.Sprintf("%s-%d", op, s.seq)
-	req.ID = id
-	req.Type = op
-	ch := make(chan reply, 1)
-	s.pending[id] = &waiter{op: op, ch: ch}
-	s.mu.Unlock()
+	cmd := shellCmd(command)
+	cmd.Dir = s.cwd
+	var out cappedBuffer
+	cmd.Stdout = &out
+	cmd.Stderr = &out
 
-	payload, err := json.Marshal(req)
-	if err != nil {
-		s.dropPending(id)
-		return reply{}, errf(CodeCommandFailed, op, "encode command: %v", err)
+	err := cmd.Run()
+	res := BashResult{Output: out.String(), Truncated: out.truncated}
+	if err == nil {
+		return res, nil
 	}
-	s.wmu.Lock()
-	_, werr := s.stdin.Write(append(payload, '\n'))
-	s.wmu.Unlock()
-	if werr != nil {
-		s.dropPending(id)
-		return reply{}, errf(CodeWriteFailed, op, "write to pi: %v", werr)
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		res.ExitCode = ee.ExitCode()
+		return res, nil
 	}
-
-	select {
-	case r := <-ch:
-		return r, r.err
-	case <-s.done:
-		s.dropPending(id)
-		return reply{}, errf(CodeClosed, op, "pi exited before responding")
-	case <-time.After(timeout):
-		s.dropPending(id)
-		return reply{}, errf(CodeTimeout, op, "timed out after %s", timeout)
+	// Not an exit error: the shell was killed by the caller's deadline, or it
+	// could not start at all.
+	if ctx.Err() != nil {
+		return BashResult{}, errf(CodeTimeout, "pi_bash", "timed out or canceled")
 	}
+	return BashResult{}, errf(CodeCommandFailed, "pi_bash", "%v", err)
 }
 
-func (s *Session) dropPending(id string) {
-	s.mu.Lock()
-	delete(s.pending, id)
-	s.mu.Unlock()
-}
-
-// getState sends get_state and returns the decoded state. It is also the
-// readiness probe: a child that answers it speaks JSONL and is usable.
-func (s *Session) getState(timeout time.Duration) (map[string]any, error) {
-	r, err := s.send("get_state", request{}, timeout)
-	if err != nil {
-		return nil, err
-	}
-	var state map[string]any
-	if len(r.data) == 0 || string(r.data) == "null" {
-		return nil, nil
-	}
-	if err := json.Unmarshal(r.data, &state); err != nil {
-		return nil, errf(CodeParseFailed, "get_state", "decode state: %v", err)
-	}
-	return state, nil
-}
-
-// State sends get_state and returns the decoded state.
-func (s *Session) State() (map[string]any, error) {
-	s.touch()
-	return s.getState(defaultCommandTimeout)
-}
-
-// Prompt sends a prompt and returns its disposition ("started", "queued" or
-// "handled"). A non-empty streamingBehavior must be "steer" or "followUp".
-func (s *Session) Prompt(message, streamingBehavior string) (string, error) {
-	r, err := s.send("prompt", request{Message: message, StreamingBehavior: streamingBehavior}, 0)
-	if err != nil {
-		return "", err
-	}
-	var d struct {
-		Disposition string `json:"disposition"`
-	}
-	if len(r.data) > 0 {
-		_ = json.Unmarshal(r.data, &d)
-	}
-	return d.Disposition, nil
-}
-
-// Bash runs a shell command through Pi's own bash tool and returns the decoded
-// result.
-func (s *Session) Bash(command string, excludeFromContext bool) (BashResult, error) {
-	r, err := s.send("bash", request{Command: command, ExcludeFromContext: excludeFromContext}, 0)
-	if err != nil {
-		return BashResult{}, err
-	}
-	var out BashResult
-	if err := json.Unmarshal(r.data, &out); err != nil {
-		return BashResult{}, errf(CodeParseFailed, "bash", "decode result: %v", err)
-	}
-	return out, nil
-}
-
-// LastText returns the last assistant message's text, or "" when there is none
-// yet (an aborted turn, or a run that only called tools).
-func (s *Session) LastText() (string, error) {
-	r, err := s.send("get_last_assistant_text", request{}, 0)
-	if err != nil {
-		return "", err
-	}
-	var d struct {
-		Text *string `json:"text"`
-	}
-	if err := json.Unmarshal(r.data, &d); err != nil {
-		return "", errf(CodeParseFailed, "get_last_assistant_text", "decode text: %v", err)
-	}
-	if d.Text == nil {
-		return "", nil
-	}
-	return *d.Text, nil
-}
-
-// WaitForSettle blocks until the child reports agent_settled at least once
-// more than it had when this call started, the context ends, or the session
-// closes. It is the caller's way to know Pi will not continue on its own.
+// WaitForSettle blocks until the agent settles at least once more than it had
+// when this call started, ctx ends, or the session closes.
 func (s *Session) WaitForSettle(ctx context.Context) error {
 	for {
 		s.settleMu.Lock()
@@ -418,11 +375,25 @@ func (s *Session) WaitForSettle(ctx context.Context) error {
 	}
 }
 
+// State returns a read-only snapshot of the session: its model, provider,
+// working directory, tool set, and whether a prompt is queued or running.
+func (s *Session) State() map[string]any {
+	tools := make([]string, len(s.tools))
+	copy(tools, s.tools)
+	return map[string]any{
+		"model":       s.model,
+		"provider":    s.provider,
+		"working_dir": s.cwd,
+		"busy":        s.pending.Load() > 0,
+		"tools":       tools,
+	}
+}
+
 // Events returns buffered milestone events, optionally clearing the buffer.
 func (s *Session) Events(clear bool) []Event {
 	s.touch()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
 	out := make([]Event, len(s.events))
 	copy(out, s.events)
 	if clear {
@@ -431,18 +402,28 @@ func (s *Session) Events(clear bool) []Event {
 	return out
 }
 
-// Done returns a channel closed when the child process exits, however it ends.
-// The watcher that removes dead sessions from the store waits on this channel.
-func (s *Session) Done() <-chan struct{} { return s.done }
+// Alive reports whether the session is still open. A pigo session lives until
+// Close; there is no child process that can die on its own.
+func (s *Session) Alive() bool { return !s.closed.Load() }
 
-// Alive reports whether the child process is still running.
-func (s *Session) Alive() bool {
-	select {
-	case <-s.done:
-		return false
-	default:
-		return true
+func (s *Session) bufferEvent(e Event) {
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	s.events = append(s.events, e)
+	if len(s.events) > maxBufferedEvents {
+		s.events = s.events[len(s.events)-maxBufferedEvents:]
 	}
+}
+
+// notifySettle advances the settle generation and wakes every waiter blocking
+// on WaitForSettle. The channel is closed and replaced under the lock, so a
+// waiter that missed this settle cannot deadlock on a stale channel.
+func (s *Session) notifySettle() {
+	s.settleMu.Lock()
+	s.settleGen++
+	close(s.settleCh)
+	s.settleCh = make(chan struct{})
+	s.settleMu.Unlock()
 }
 
 func (s *Session) touch() { s.lastUsed.Store(time.Now().UnixNano()) }
@@ -453,66 +434,67 @@ func (s *Session) LastUsed() time.Time { return time.Unix(0, s.lastUsed.Load()) 
 // CreatedAt is when this session was opened.
 func (s *Session) CreatedAt() time.Time { return s.created }
 
-// Target is the working directory the agent runs in (its worktree).
+// Target is the working directory the agent is rooted at (its worktree).
 func (s *Session) Target() string { return s.cwd }
 
-// Model is the agent's model, or "" when Pi's default is used.
+// Model is the agent's model id.
 func (s *Session) Model() string { return s.model }
 
-// Name is the session display name, or "" when not set.
+// Name is the session display label, or "" when not set.
 func (s *Session) Name() string { return s.name }
 
-// NewDetached returns a Session that is not connected to any child process,
-// for callers — notably tests — that exercise session bookkeeping (touch,
-// alive/dead state, store sweeps) without booting a real agent. It has no
-// process, so Close is a no-op. alive selects whether the session models a
-// live child (open done channel) or one that has already exited (closed done
-// channel).
-func NewDetached(cwd string, alive bool) *Session {
-	s := &Session{
-		cwd:      cwd,
-		created:  time.Now(),
-		pending:  map[string]*waiter{},
-		settleCh: make(chan struct{}),
-		done:     make(chan struct{}),
-	}
-	if !alive {
-		s.doneOnce.Do(func() { close(s.done) })
-	}
-	return s
-}
-
-// Close stops the child process. Safe to call twice.
+// Close stops the session. It interrupts any in-flight run, waits for it to
+// release the agent, then releases the agent's resources. Safe to call twice.
 func (s *Session) Close() error {
+	s.launchMu.Lock()
+	if s.closed.Load() {
+		s.launchMu.Unlock()
+		return nil
+	}
+	s.closed.Store(true)
+	close(s.done)
+	s.cancel()
+	s.launchMu.Unlock()
+
 	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
+	err := s.agent.Close()
 	s.mu.Unlock()
-
-	// A detached session (NewDetached) has no child to signal or reap.
-	if s.cmd == nil || s.cmd.Process == nil {
-		if s.stdin != nil {
-			_ = s.stdin.Close()
-		}
-		return nil
-	}
-
-	select {
-	case <-s.done:
-	default:
-		// Closing stdin asks pi for an orderly shutdown; it disposes the
-		// runtime and waits for pending work before exiting. Escalate to
-		// SIGKILL if it lingers.
-		_ = s.stdin.Close()
-		select {
-		case <-s.done:
-		case <-time.After(closeGrace):
-			_ = s.cmd.Process.Kill()
-		}
-	}
-	_ = s.stdin.Close()
-	return reaper.Wait(s.cmd)
+	return err
 }
+
+// mergeContext returns a context canceled when either base or other is done.
+func mergeContext(base, other context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(base)
+	stop := context.AfterFunc(other, cancel)
+	return ctx, func() { stop(); cancel() }
+}
+
+// shellCmd builds a command that runs command through the platform shell.
+func shellCmd(command string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		return exec.Command("cmd", "/C", command)
+	}
+	return exec.Command("sh", "-c", command)
+}
+
+// cappedBuffer caps total output at maxBashOutput and flags the truncation.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	if c.buf.Len() >= maxBashOutput {
+		c.truncated = true
+		return len(p), nil
+	}
+	room := maxBashOutput - c.buf.Len()
+	if len(p) > room {
+		_, _ = c.buf.Write(p[:room])
+		c.truncated = true
+		return len(p), nil
+	}
+	return c.buf.Write(p)
+}
+
+func (c *cappedBuffer) String() string { return c.buf.String() }

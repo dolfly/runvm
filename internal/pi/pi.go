@@ -1,18 +1,13 @@
-// Package pi drives a Pi coding agent as a long-lived child process over its
-// JSONL RPC protocol.
+// Package pi hosts a pigo coding agent — the Go reimplementation of Pi — inside
+// the runvm process, and exposes it through the pi_* tool family.
 //
-// Pi's RPC mode ("pi --mode rpc") is a bidirectional, line-delimited JSON
-// stream on the child's stdin/stdout: commands go in, responses and session
-// events come out. runvm hosts one pi process per session — mirroring how h5
-// hosts one page per process — correlates command responses by id, buffers a
-// bounded tail of session events, and exposes the whole thing as a pi_* tool
-// family through the MCP surface. MCP stays the single entry point: pi is one
-// more backend, not a second RPC dialect.
-//
-// The wire contract is Pi's own, documented at
-// https://github.com/earendil-works/pi/blob/main/packages/coding-agent/src/modes/rpc
-// (RPC mode, commands, and the JSON event stream). Only the records this
-// backend consumes are modelled here; the rest are buffered verbatim.
+// One pi_open call is one pigo agent.Session rooted at a working directory
+// (typically a git worktree). The agent runs in-process, so the Docker image
+// needs no Node or Pi CLI: pigo is compiled into the runvm binary. A Session is
+// not safe for concurrent use, so every Session serializes its own Prompt,
+// Bash and Close calls, and prompts run on a background goroutine while the MCP
+// call returns immediately. MCP stays the single entry point: pigo is one more
+// backend, not a second protocol.
 package pi
 
 import (
@@ -20,45 +15,30 @@ import (
 	"fmt"
 )
 
-// request is one command written to the child's stdin. Only the fields a given
-// command type uses are set; encoding/json omits the rest, so an empty field
-// never becomes a spurious zero value on the wire.
-type request struct {
-	ID                 string `json:"id,omitempty"`
-	Type               string `json:"type"`
-	Message            string `json:"message,omitempty"`
-	StreamingBehavior  string `json:"streamingBehavior,omitempty"`
-	Command            string `json:"command,omitempty"`
-	ExcludeFromContext bool   `json:"excludeFromContext,omitempty"`
+// BashResult is the outcome of a shell command run in a session's working
+// directory. A non-zero ExitCode is data, not an error: the command ran and
+// answered, it just answered "failed".
+type BashResult struct {
+	Output    string `json:"output"`
+	ExitCode  int    `json:"exit_code"`
+	Cancelled bool   `json:"cancelled"`
+	Truncated bool   `json:"truncated"`
 }
 
-// record is one line from the child's stdout. Type tells the consumer which
-// family it belongs to; the remaining fields are read only by the consumers
-// that care, so a record can carry more than this struct models and still
-// decode.
-type record struct {
-	ID      string          `json:"id,omitempty"`
-	Type    string          `json:"type"`
-	Command string          `json:"command,omitempty"`
-	Success bool            `json:"success"`
-	Error   string          `json:"error,omitempty"`
-	Data    json.RawMessage `json:"data,omitempty"`
-	Aborted bool            `json:"aborted,omitempty"`
-
-	// assistantMessageEvent is the nested update on message_update records;
-	// its type decides whether a message_update is a milestone worth buffering
-	// or a high-frequency delta.
-	AssistantMessageEvent struct {
-		Type string `json:"type"`
-	} `json:"assistantMessageEvent,omitempty"`
-}
-
-// Event is one buffered session event, kept as it appeared on the wire. The
-// buffer holds a bounded tail (see maxBufferedEvents), so a run that streams a
-// lot of text cannot grow the server's memory without bound.
+// Event is one buffered milestone event from an agent run. High-frequency
+// streaming deltas (message/thinking text, partial tool output) are consumed
+// and dropped; the authoritative text arrives as message_end and through
+// PromptWait / the last_text field.
 type Event struct {
-	Type string          `json:"type"`
-	Raw  json.RawMessage `json:"raw"`
+	Type         string          `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	Tool         string          `json:"tool,omitempty"`
+	Args         json.RawMessage `json:"args,omitempty"`
+	Result       string          `json:"result,omitempty"`
+	IsError      bool            `json:"is_error,omitempty"`
+	Error        string          `json:"error,omitempty"`
+	InputTokens  int             `json:"input_tokens,omitempty"`
+	OutputTokens int             `json:"output_tokens,omitempty"`
 }
 
 // Code is the stable failure vocabulary of the pi backend. Every error the
@@ -70,20 +50,16 @@ const (
 	// CodeOK is not an error code; it exists so callers have a named success
 	// value to compare against.
 	CodeOK Code = "ok"
-	// CodeSpawnFailed means the pi child could not be started at all.
+	// CodeSpawnFailed means the pigo session could not be constructed: an
+	// invalid working directory, an unknown tool name, an invalid thinking
+	// level, or an unresolvable provider.
 	CodeSpawnFailed Code = "spawn_failed"
-	// CodeNotReady means the child started but never answered the readiness
-	// probe (get_state), so it was torn down.
-	CodeNotReady Code = "not_ready"
-	// CodeClosed means the session was already closed, or the child exited
-	// before an answer arrived.
+	// CodeClosed means the session was already closed, or the agent run was
+	// canceled because the session closed mid-turn.
 	CodeClosed Code = "closed"
-	// CodeWriteFailed means a command could not be written to the child.
-	CodeWriteFailed Code = "write_failed"
-	// CodeCommandFailed means the child answered a command with success:false.
+	// CodeCommandFailed means the agent rejected or failed a prompt — a model
+	// or provider error, preserved in the message rather than swallowed.
 	CodeCommandFailed Code = "command_failed"
-	// CodeParseFailed means the child's reply could not be decoded.
-	CodeParseFailed Code = "parse_failed"
 	// CodeTimeout means an operation did not finish within its deadline.
 	CodeTimeout Code = "timeout"
 )
@@ -105,35 +81,7 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
-// errf builds a coded error. op names the command or tool that failed.
+// errf builds a coded error. op names the tool or operation that failed.
 func errf(code Code, op, format string, args ...any) *Error {
 	return &Error{Code: code, Op: op, Err: fmt.Errorf(format, args...)}
-}
-
-// bufferable reports whether a record is worth keeping in the bounded event
-// buffer. Milestone events (turns, messages, tool results, settle, compaction,
-// retries, errors) are kept; high-frequency streaming deltas are consumed and
-// dropped, because the authoritative content arrives as message_end or through
-// get_messages / get_last_assistant_text.
-func bufferable(r record) bool {
-	switch r.Type {
-	case "agent_start", "agent_end", "agent_settled",
-		"turn_start", "turn_end",
-		"message_start", "message_end",
-		"tool_execution_start", "tool_execution_end",
-		"bash_execution_update",
-		"compaction_start", "compaction_end",
-		"auto_retry_start", "auto_retry_end",
-		"summarization_retry_scheduled", "summarization_retry_attempt_start", "summarization_retry_finished",
-		"queue_update", "entry_appended", "session_info_changed", "thinking_level_changed",
-		"extension_error":
-		return true
-	case "message_update":
-		switch r.AssistantMessageEvent.Type {
-		case "text_end", "thinking_end", "toolcall_end", "done", "error":
-			return true
-		}
-		return false
-	}
-	return false
 }

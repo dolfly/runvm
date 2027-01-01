@@ -12,26 +12,29 @@ import (
 	"github.com/dolfly/runvm/internal/policy"
 )
 
-// registerPITools adds the pi_* tool family. Pi is a coding agent hosted as a
-// long-lived child process; the tools expose one session per process, prompt
-// it, run shell commands through its own bash tool, and wait for it to settle.
+// registerPITools adds the pi_* tool family. Pi here is pigo, the Go
+// reimplementation of the Pi coding agent, compiled into the runvm binary and
+// hosted in-process: no Node, Pi CLI, or child process is needed at runtime.
+// One pi_open call is one agent session rooted at a working directory
+// (typically a git worktree). MCP stays the single entry point; pigo is one
+// more backend, not a second protocol.
 func (s *Set) registerPITools(srv *mcp.Server) {
 	srv.Add(mcp.Tool{
 		Name: "pi_open",
-		Description: "Open a Pi coding-agent session in a child process (pi --mode rpc --no-session). " +
-			"Returns a session id. The agent runs in \"cwd\" (default: the server's working directory) — point it at a " +
-			"git worktree to have it operate on that checkout. One session is one process, so two sessions can run in " +
-			"parallel without cross-talk. Set \"model\" (and \"provider\" when the model needs a specific one) to pick a " +
-			"model, or omit them to use Pi's configured default. \"no_session\": true (the default) is ephemeral; set it to " +
-			"false and give \"session_dir\" to persist the conversation.",
+		Description: "Open a Pi coding-agent session in-process (pigo, the Go Pi reimplementation; no child process). " +
+			"Returns a session id. The agent is rooted at \"cwd\" (default: the server's working directory) — point it at a " +
+			"git worktree to have it operate on that checkout. One session is one agent instance, so two sessions can run " +
+			"in parallel without cross-talk. Set \"model\" (and \"provider\" when the model needs a specific one) to pick a " +
+			"model, or omit them to use the default (openrouter/free). To use a custom endpoint, set \"base_url\" and " +
+			"\"protocol\" (\"openai\" or \"anthropic\"); optionally pass \"api_key\" to override the provider's env var.",
 		InputSchema: object(map[string]any{
-			"cwd":         str("Working directory the agent runs in, typically a git worktree (default: server cwd)"),
-			"model":       str("Model pattern or id for the agent; omit to use Pi's default"),
-			"provider":    str("Provider to search for --model (only needed with an ambiguous model)"),
-			"name":        str("Session display name (--name)"),
-			"session_dir": str("Directory for session storage (--session-dir; requires no_session:false)"),
-			"no_session":  boolean("Don't save the session (ephemeral). Default true."),
-			"env":         objectFields(map[string]any{"type": "string"}, "Extra environment variables for the child"),
+			"cwd":      str("Working directory the agent runs in, typically a git worktree (default: server cwd)"),
+			"model":    str("Model id for the agent; omit to use the default (openrouter/free)"),
+			"provider": str("Provider to use with --model (only needed with an ambiguous model)"),
+			"base_url": str("Custom API endpoint base URL (pair with \"protocol\")"),
+			"protocol": str("Wire protocol for base_url: \"openai\" or \"anthropic\""),
+			"api_key":  str("API key override for the provider (default: the provider's env var)"),
+			"name":     str("Session display name"),
 		}),
 		Handler: s.piOpen,
 		Policy:  policy.Meta{Axes: policy.AxisShell},
@@ -39,15 +42,14 @@ func (s *Set) registerPITools(srv *mcp.Server) {
 
 	srv.Add(mcp.Tool{
 		Name: "pi_prompt",
-		Description: "Send a message to a pi session and return how Pi queued it (\"started\", \"queued\" or \"handled\"). " +
-			"The prompt is accepted immediately while the agent works asynchronously: set \"wait\": true to block until the " +
-			"agent settles and return its last text, or poll pi_wait / pi_state. \"streaming_behavior\" is \"steer\" or " +
-			"\"followUp\" when this message continues a turn already in flight.",
+		Description: "Send a message to a pi session. Without \"wait\", the prompt is queued and returns immediately with " +
+			"a disposition (\"started\" if no other turn was in flight, \"queued\" if one was); observe the run with " +
+			"pi_wait / pi_state / pi_events. With \"wait\": true, the call blocks until the agent settles and returns its " +
+			"final text (disposition \"handled\").",
 		InputSchema: object(map[string]any{
-			"session":            str("Session id from pi_open"),
-			"message":            str("The prompt to send to the agent"),
-			"streaming_behavior": str("steer | followUp — only when steering a turn already in flight"),
-			"wait":               boolean("Wait for the agent to settle and return its last text (default false)"),
+			"session": str("Session id from pi_open"),
+			"message": str("The prompt to send to the agent"),
+			"wait":    boolean("Wait for the agent to settle and return its final text (default false)"),
 		}, "session", "message"),
 		Handler: s.piPrompt,
 		Policy:  policy.Meta{Axes: policy.AxisShell},
@@ -55,14 +57,12 @@ func (s *Set) registerPITools(srv *mcp.Server) {
 
 	srv.Add(mcp.Tool{
 		Name: "pi_bash",
-		Description: "Run a shell command through Pi's own bash tool and return its output and exit code. " +
-			"The command runs in the session's working directory, so it sees the worktree's files. Set " +
-			"\"exclude_from_context\": true to keep the output out of the agent's context. Unlike a raw shell, the result " +
-			"is a stable struct: output, exit_code, cancelled, truncated — a non-zero exit is data, not an exception.",
+		Description: "Run a shell command in the session's working directory and return its output and exit code. " +
+			"The command sees the worktree's files. The result is a stable struct: output, exit_code, cancelled, " +
+			"truncated — a non-zero exit is data, not an exception.",
 		InputSchema: object(map[string]any{
-			"session":              str("Session id from pi_open"),
-			"command":              str("The shell command to run"),
-			"exclude_from_context": boolean("Keep the output out of the agent's context (default false)"),
+			"session": str("Session id from pi_open"),
+			"command": str("The shell command to run"),
 		}, "session", "command"),
 		Handler: s.piBash,
 		Policy:  policy.Meta{Axes: policy.AxisShell},
@@ -80,15 +80,15 @@ func (s *Set) registerPITools(srv *mcp.Server) {
 
 	srv.Add(mcp.Tool{
 		Name:        "pi_state",
-		Description: "Return the session's current state from Pi's get_state (queue, current turn, idle state). Read-only; does not touch the agent.",
+		Description: "Return the session's current state: model, provider, working directory, tool set, and whether a prompt is queued or running. Read-only; does not touch the agent.",
 		InputSchema: object(map[string]any{"session": str("Session id from pi_open")}, "session"),
 		Handler:     s.piState,
 	})
 
 	srv.Add(mcp.Tool{
 		Name: "pi_events",
-		Description: "Return buffered session events (agent lifecycle, turns, tool runs, settle) since the last read, and clear the buffer. " +
-			"High-frequency message deltas are consumed, not buffered; the authoritative text comes from pi_prompt(wait) or Pi's own get_messages.",
+		Description: "Return buffered session events (message_end, tool runs, usage, settle, errors) since the last read, and clear the buffer. " +
+			"High-frequency message deltas are consumed, not buffered; the authoritative text comes from pi_prompt(wait:true).",
 		InputSchema: object(map[string]any{
 			"session": str("Session id from pi_open"),
 			"clear":   boolean("Clear the buffer after returning it (default true)"),
@@ -98,7 +98,7 @@ func (s *Set) registerPITools(srv *mcp.Server) {
 
 	srv.Add(mcp.Tool{
 		Name:        "pi_close",
-		Description: "Close a pi session and stop its child process. Idempotent: closing a missing or already-closed session is reported, not fatal.",
+		Description: "Close a pi session and release its resources. Idempotent: closing a missing or already-closed session is reported, not fatal.",
 		InputSchema: object(map[string]any{"session": str("Session id from pi_open")}, "session"),
 		Handler:     s.piClose,
 		Policy:      policy.Meta{Action: policy.ActionCommit, Axes: policy.AxisShell},
@@ -117,13 +117,13 @@ func (s *Set) piSession(id string) (*pi.Session, error) {
 
 func (s *Set) piOpen(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
-		Cwd        string            `json:"cwd"`
-		Model      string            `json:"model"`
-		Provider   string            `json:"provider"`
-		Name       string            `json:"name"`
-		SessionDir string            `json:"session_dir"`
-		NoSession  *bool             `json:"no_session"`
-		Env        map[string]string `json:"env"`
+		Cwd      string `json:"cwd"`
+		Model    string `json:"model"`
+		Provider string `json:"provider"`
+		BaseURL  string `json:"base_url"`
+		Protocol string `json:"protocol"`
+		APIKey   string `json:"api_key"`
+		Name     string `json:"name"`
 	}
 	if err := decode(raw, &a); err != nil {
 		return nil, err
@@ -131,43 +131,31 @@ func (s *Set) piOpen(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err := s.reserved(); err != nil {
 		return nil, fmt.Errorf("pi_open: %w", err)
 	}
-	noSession := true
-	if a.NoSession != nil {
-		noSession = *a.NoSession
-	}
-	if !noSession && strings.TrimSpace(a.SessionDir) == "" {
-		// A persistent session needs somewhere to persist; refuse rather than
-		// silently write into Pi's default and surprise the caller.
-		return nil, fmt.Errorf("pi_open: no_session:false requires session_dir")
-	}
 	sess, err := pi.Open(pi.Options{
-		Cwd:        a.Cwd,
-		Model:      a.Model,
-		Provider:   a.Provider,
-		Name:       a.Name,
-		SessionDir: a.SessionDir,
-		NoSession:  noSession,
-		Env:        a.Env,
+		Cwd:      a.Cwd,
+		Model:    a.Model,
+		Provider: a.Provider,
+		BaseURL:  a.BaseURL,
+		Protocol: a.Protocol,
+		APIKey:   a.APIKey,
+		Name:     a.Name,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("pi_open: %w", err)
 	}
 	id := s.Pi.Add(sess)
 	s.recordSession()
-	s.watchPi(id, sess)
 	return map[string]any{
-		"session":    id,
-		"cwd":        sess.Target(),
-		"no_session": noSession,
+		"session": id,
+		"cwd":     sess.Target(),
 	}, nil
 }
 
 func (s *Set) piPrompt(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
-		Session           string `json:"session"`
-		Message           string `json:"message"`
-		StreamingBehavior string `json:"streaming_behavior"`
-		Wait              *bool  `json:"wait"`
+		Session string `json:"session"`
+		Message string `json:"message"`
+		Wait    *bool  `json:"wait"`
 	}
 	if err := decode(raw, &a); err != nil {
 		return nil, err
@@ -179,33 +167,31 @@ func (s *Set) piPrompt(ctx context.Context, raw json.RawMessage) (any, error) {
 	if strings.TrimSpace(a.Message) == "" {
 		return nil, fmt.Errorf("pi_prompt: message is required")
 	}
-	if sb := a.StreamingBehavior; sb != "" && sb != "steer" && sb != "followUp" {
-		return nil, fmt.Errorf("pi_prompt: streaming_behavior must be \"steer\", \"followUp\" or empty, got %q", sb)
-	}
-	disposition, err := sess.Prompt(a.Message, a.StreamingBehavior)
-	if err != nil {
-		return nil, fmt.Errorf("pi_prompt: %w", err)
-	}
-	out := map[string]any{"disposition": disposition}
 	if a.Wait != nil && *a.Wait {
-		if err := sess.WaitForSettle(ctx); err != nil {
-			return nil, fmt.Errorf("pi_prompt: %w", err)
-		}
-		out["settled"] = true
-		text, err := sess.LastText()
+		// Synchronous: run the turn to completion and return its text. This is
+		// one atomic operation, so there is no window in which a settle can be
+		// missed between "send" and "wait".
+		text, err := sess.PromptWait(ctx, a.Message)
 		if err != nil {
 			return nil, fmt.Errorf("pi_prompt: %w", err)
 		}
-		out["last_text"] = text
+		return map[string]any{
+			"disposition": "handled",
+			"settled":     true,
+			"last_text":   text,
+		}, nil
 	}
-	return out, nil
+	disposition, err := sess.Prompt(a.Message)
+	if err != nil {
+		return nil, fmt.Errorf("pi_prompt: %w", err)
+	}
+	return map[string]any{"disposition": disposition}, nil
 }
 
 func (s *Set) piBash(ctx context.Context, raw json.RawMessage) (any, error) {
 	var a struct {
-		Session            string `json:"session"`
-		Command            string `json:"command"`
-		ExcludeFromContext *bool  `json:"exclude_from_context"`
+		Session string `json:"session"`
+		Command string `json:"command"`
 	}
 	if err := decode(raw, &a); err != nil {
 		return nil, err
@@ -217,8 +203,7 @@ func (s *Set) piBash(ctx context.Context, raw json.RawMessage) (any, error) {
 	if strings.TrimSpace(a.Command) == "" {
 		return nil, fmt.Errorf("pi_bash: command is required")
 	}
-	exclude := a.ExcludeFromContext != nil && *a.ExcludeFromContext
-	res, err := sess.Bash(a.Command, exclude)
+	res, err := sess.Bash(ctx, a.Command)
 	if err != nil {
 		return nil, fmt.Errorf("pi_bash: %w", err)
 	}
@@ -265,11 +250,7 @@ func (s *Set) piState(ctx context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := sess.State()
-	if err != nil {
-		return nil, fmt.Errorf("pi_state: %w", err)
-	}
-	return state, nil
+	return sess.State(), nil
 }
 
 func (s *Set) piEvents(ctx context.Context, raw json.RawMessage) (any, error) {
