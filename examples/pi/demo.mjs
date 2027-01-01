@@ -9,7 +9,8 @@
  *        pi_state -> pi_close. No model or API key is needed; every step waits
  * for the previous response, so there is no session-id race.
  *
- * Requires: ./bin/runvm built (make build-plain) and `pi` on PATH.
+ * Requires: ./bin/runvm built (make build-plain). pigo is compiled into the
+ * binary, so no Node or `pi` CLI is needed.
  */
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';

@@ -30,14 +30,14 @@ flowchart TB
   REG --> A["android 后端<br/>in-process"]
   REG --> I["ios 后端<br/>in-process"]
   REG --> H["h5 后端<br/>进程外"]
-  REG --> P["pi 后端<br/>进程外"]
+  REG --> P["pi 后端<br/>进程内"]
   A --> G["golem emulator<br/>bionic libc + unicorn(purego)"]
   G --> SO[("libfoo.so<br/>AArch64")]
   I --> G
   G --> DY[("libfoo.dylib<br/>Mach-O arm64, no bionic")]
   H -->|"JSONL 管道"| W["runvm web-host<br/>webframe.Frame"]
   W --> K["系统 WebView<br/>WebKitGTK / WKWebView / WebView2"]
-  P -->|"JSONL RPC"| PI["pi --mode rpc<br/>coding agent（worktree）"]
+  P -->|pigo SDK| PI["github.com/smallnest/pigo<br/>进程内 agent（worktree）"]
 ```
 
 三层职责分明:
@@ -54,7 +54,7 @@ flowchart TB
 
 **H5 用子进程而不是同进程**:webframe 的 `Frame` 必须建在主 goroutine 上,`Run()` 会一直阻塞它——一个页面独占一个进程。而 MCP 服务器要长期存活并服务多个会话,两者无法共存于一个主线程。所以每个页面是一个 `runvm web-host` 子进程,父子之间走一行一个 JSON 的管道:控制流清晰,页面崩了也不会带走 MCP 服务器。
 
-**Pi 用子进程而不是同进程**:Pi coding agent 自己就是长活的 Node 进程,还要能并行跑多个会话、互不串话——一个 `pi_open` = 一个 `pi --mode rpc` 子进程 = 两根独立管道。runvm 只做适配层:把 Pi 的 JSONL RPC（命令进、`response`/会话事件出）接进 `session.Store`，命令按 `id` 关联、里程碑事件进有界缓冲，错误从固定集合（`spawn_failed`/`not_ready`/`closed`/…）里出。agent 崩了不会带走 MCP 服务器。
+**Pi 用进程内 pigo 而不是子进程**:Pi coding agent 的原版是长活的 Node 进程，但部署镜像里没有 Node/`pi` 运行时——所有 `pi_*` 都报 `spawn_failed`。所以 runvm 把 **pigo**（Pi 的 Go 重实现，`github.com/smallnest/pigo`）直接编译进二进制：一个 `pi_open` = 一个进程内的 `agent.Session`，既去掉了运行时依赖，又天然隔离了多个会话（各持一份状态，互不串话）。MCP 仍是唯一入口，pigo 只是又一个后端。
 
 **iOS 的 dylib 和 Android 的 `.so` 走同一个模拟器,但不是一个后端**。分流点是**容器格式**而不是扩展名或调用方的意图:golem 自己按魔数选人格(`loader.Sniff`),所以 runvm 只需要在 `android.Open` 之前看一眼——是 Mach-O 就不喂 bionic sysroot、不建 JNI 表,交给 golem 的 Darwin 人格。`android_open` 遇到 Mach-O 也会自动转到这条路上,返回 `ios-N` 会话。诚实的边界是"纯计算":dylib 自己定义的符号能跑;它从 libSystem / Objective-C 导入的东西(`malloc`、`objc_msgSend` …)没有实现,也没有宿主桩可注册(Darwin 的 `ReplaceFns` 还在 golem 的 `internal` 里)。这时分两种情形:直接 `ios_call` 这个符号会明确报「imported but has no implementation」;而 dylib 内部调它,拿到的是 golem 的乐观桩 0(包了 `strlen` 的函数返回 0 而不是长度)。`ios_imports` 读的是 `LC_SYMTAB` 加 bind 流 / chained fixups——也就是 loader 真正用来绑定的那些来源——`ios_open` 的 `system_libs` 则是 `LC_LOAD_DYLIB` 的字面声明。
 
@@ -164,13 +164,13 @@ Linux 依赖:`apt install libwebkit2gtk-4.1-0 xvfb libgl1-mesa-dri`;Unicorn 在 
 | `h5_console` | 取回缓冲的 console 与页面异常 |
 | `h5_screenshot` | 把页面截成 PNG 返回(Linux,需 `visible: true`) |
 | `h5_close` | 关闭页面宿主进程 |
-| `pi_open` | 起一个 Pi coding agent 子进程（`pi --mode rpc`），`cwd` 指向一个 git worktree，返回 `pi-N` |
-| `pi_prompt` | 发提示词，返回 `started`/`queued`/`handled`；`wait:true` 则等到 `agent_settled` 并带回最后文本 |
-| `pi_bash` | 经 Pi 自己的 bash 工具在会话 cwd 跑命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
+| `pi_open` | 建一个进程内 pigo agent 会话，`cwd` 指向一个 git worktree，返回 `pi-N`（可传 `model`/`provider`/`base_url`/`protocol`/`api_key` 自定义端点） |
+| `pi_prompt` | 发提示词，返回 `started`/`queued`；`wait:true` 则同步等到 settle 并带回最后文本（`handled`） |
+| `pi_bash` | 在会话 `cwd` 跑 shell 命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
 | `pi_wait` | 阻塞到 agent settle（没有更多自主工作） |
-| `pi_state` | 读 Pi 的当前状态（get_state，只读） |
+| `pi_state` | 读 pigo agent 的当前状态（model/provider/working_dir/tools/busy，只读） |
 | `pi_events` | 取回缓冲的里程碑事件并清缓冲 |
-| `pi_close` | 关会话、停子进程 |
+| `pi_close` | 关会话、释放 agent 资源 |
 
 参数细节见 [工具参考](docs/tools.md)。请求是**并发处理**的(不同会话互不阻塞),响应按 `id` 对应,可能乱序返回。`android_call` 的 `args` 支持三种形态,一条调用就能覆盖大多数 native 接口:
 
@@ -366,7 +366,7 @@ internal/console/  HTTP 控制台(SPA + 登录鉴权 + 只读 MCP 调试页)
 internal/android/ golem 会话池 + ELF 导出表 + JNI 桩
 internal/ios/     golem 会话池 + Mach-O 导出/导入表(无 JNI)
 internal/h5/      webframe 宿主(子进程)与驱动
-internal/pi/      Pi coding agent 宿主(子进程 JSONL RPC 适配层)
+internal/pi/      pigo 宿主（进程内 Go 版 Pi coding agent）
 internal/doctor/  真实探测各后端
 web/              控制台前端(Vite + 原版 TS,产出内嵌进 internal/console/static/dist/)
 ```

@@ -296,9 +296,9 @@ func staleReason(e persist.Entry, profilesDir string) string {
 		return "emulator state is never persisted; only the record survives a restart"
 	case "pi":
 		if e.Target == "" {
-			return "pi agent process is never persisted; only the record survives a restart"
+			return "pi agent is in-process and never persisted; only the record survives a restart"
 		}
-		return fmt.Sprintf("pi agent process is never persisted; call pi_open with cwd %q to bring it back", e.Target)
+		return fmt.Sprintf("pi agent is in-process and never persisted; call pi_open with cwd %q to bring it back", e.Target)
 	default:
 		return "unknown backend in the ledger; the record is ignored"
 	}

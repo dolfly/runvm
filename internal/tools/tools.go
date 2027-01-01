@@ -936,9 +936,11 @@ func (s *Set) reserved() error {
 	return nil
 }
 
-// sweepDead removes h5 and pi sessions whose host process has already exited.
-// Each removal is guarded by Store.Delete, so a session is released exactly
-// once no matter how many sweeps race. It also reaps the zombie process.
+// sweepDead removes h5 sessions whose host process has already exited. Each
+// removal is guarded by Store.Delete, so a session is released exactly once no
+// matter how many sweeps race. It also reaps the zombie process. Pi sessions
+// are in-process and have no host to die, so only their idle reaper closes
+// them.
 func (s *Set) sweepDead() int {
 	removed := 0
 	for _, id := range s.H5.IDs() {
@@ -948,16 +950,6 @@ func (s *Set) sweepDead() int {
 		}
 		if gone, _ := s.closeH5(id); gone {
 			s.recordReclaim("h5", id, "dead")
-			removed++
-		}
-	}
-	for _, id := range s.Pi.IDs() {
-		sess, ok := s.Pi.Get(id)
-		if !ok || sess.Alive() {
-			continue
-		}
-		if gone, _ := s.closePi(id); gone {
-			s.recordReclaim("pi", id, "dead")
 			removed++
 		}
 	}
@@ -988,27 +980,15 @@ func (s *Set) watchH5(id string, sess *h5.Session) {
 	}()
 }
 
-// closePi removes id from the pi store and stops its child process, exactly
-// once. pi_close, the exit watcher, the dead-session sweep and
-// runvm_close_all all converge here; Store.Delete and Session.Close are each
-// idempotent, so concurrent callers cannot double-close.
+// closePi removes id from the pi store and releases its agent resources,
+// exactly once. pi_close and runvm_close_all converge here; Store.Delete and
+// Session.Close are each idempotent, so concurrent callers cannot double-close.
 func (s *Set) closePi(id string) (bool, error) {
 	sess, gone := s.Pi.Delete(id)
 	if !gone {
 		return false, nil
 	}
 	return true, sess.Close()
-}
-
-// watchPi removes a pi session as soon as its child process exits, without
-// waiting for the next pi_open or the idle reaper to notice.
-func (s *Set) watchPi(id string, sess *pi.Session) {
-	go func() {
-		<-sess.Done()
-		if gone, _ := s.closePi(id); gone {
-			s.recordReclaim("pi", id, "dead")
-		}
-	}()
 }
 
 // sessionSummary lists live sessions in a form the model can act on: which
@@ -1099,7 +1079,7 @@ func (s *Set) h5Details() []map[string]any {
 }
 
 // piDetails renders each pi session with enough to decide whether to close it:
-// its worktree target, model, last_used, and whether the child is still alive.
+// its worktree target, model, last_used, and whether the session is still alive.
 func (s *Set) piDetails() []map[string]any {
 	ids := s.Pi.IDs()
 	out := make([]map[string]any, 0, len(ids))

@@ -157,25 +157,26 @@ MIT 驱动，负责把扩展消息路由桩掉并暴露 `window.__webbrainRun`�
 
 ## Pi（coding agent 适配层）
 
-`pi_*` 工具把 Pi coding agent 作为长活子进程驱动（`pi --mode rpc`），一个会话一个进程。MCP 仍是唯一入口，Pi 只是又一个后端。
+`pi_*` 工具把 **pigo**（Pi 的 Go 重实现，编译进 runvm 二进制）作为进程内 agent 驱动，一个会话一个 `agent.Session`。MCP 仍是唯一入口，pigo 只是又一个后端——镜像无需 Node 或 `pi` CLI。
 
 | 工具 | 关键参数 | 作用 |
 |---|---|---|
-| `pi_open` | `cwd`、`model`、`provider`、`name`、`session_dir`、`no_session`、`env` | 起一个 agent 子进程，返回会话 id（启动即探活） |
-| `pi_prompt` | `session`、`message`、`streaming_behavior`、`wait` | 发提示词，返回 `started`/`queued`/`handled`；`wait:true` 则等到 `agent_settled` 并带回最后文本 |
-| `pi_bash` | `session`、`command`、`exclude_from_context` | 经 Pi 自己的 bash 工具跑命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
+| `pi_open` | `cwd`、`model`、`provider`、`base_url`、`protocol`、`api_key`、`name` | 建一个进程内 agent 会话，返回会话 id（启动即校验目录与模型/provider） |
+| `pi_prompt` | `session`、`message`、`wait` | 发提示词，返回 `started`/`queued`；`wait:true` 同步等到 settle 并带回最后文本（`handled`） |
+| `pi_bash` | `session`、`command` | 在会话 `cwd` 里跑 shell 命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
 | `pi_wait` | `session`、`timeout_ms` | 阻塞到 agent settle（没有更多自主工作） |
-| `pi_state` | `session` | 当前队列 / 活动轮次 / 空闲态（get_state） |
-| `pi_events` | `session`、`clear` | 取回里程碑事件（agent 生命周期、轮次、工具运行、settle）并清缓冲 |
-| `pi_close` | `session` | 关会话、停子进程（幂等） |
+| `pi_state` | `session` | model / provider / working_dir / tools / busy（是否排队或在跑） |
+| `pi_events` | `session`、`clear` | 取回里程碑事件（message_end、工具运行、usage、settle、error）并清缓冲 |
+| `pi_close` | `session` | 关会话、释放 agent 资源（幂等） |
 
 要点：
 
-- **默认一次性**：`no_session` 默认 `true`（`--no-session`），会话即用即丢；传 `no_session:false` 必须带 `session_dir`，否则报错而不是偷偷写进 Pi 默认目录。
-- **worktree**：`cwd` 指向一个 git worktree，agent 就在那个 checkout 里读写，`pi_bash` 的 `exit_code` 非零是数据不是异常。
-- **长轮次**：`pi_prompt` 立即被接受、agent 异步推进；单次工具调用受全局 120 秒上限，长任务用 `wait:false` + 轮询 `pi_wait`/`pi_state`（会话在后台继续跑，不会因一次调用超时而丢）。
-- **错误码稳定**：失败从 `spawn_failed` / `not_ready` / `closed` / `write_failed` / `command_failed` / `parse_failed` / `timeout` 中出，不吞异常、不伪成功。
-- **进程退出即出栈**：pi 子进程退出会被即时从注册表移除并释放配额（`reclaimed` 记 `dead`），与 h5 一致；服务重启后台账只留记录，`stale` 原因附 `target`。
+- **worktree**：`cwd` 指向一个 git worktree，agent 就在那个 checkout 里读写；`pi_bash` 的 `exit_code` 非零是数据不是异常。
+- **自定义端点**：默认模型 `openrouter/free`；传 `base_url` + `protocol`（`openai` 或 `anthropic`）指向自建端点，`api_key` 覆盖 provider 的环境变量（不落日志）。
+- **长轮次**：`pi_prompt` 立即被接受、agent 异步推进（`started`/`queued`，FIFO 派发）；单次工具调用受全局 120 秒上限，长任务用 `wait:false` + 轮询 `pi_wait`/`pi_state`（会话在后台继续跑，不会因一次调用超时而丢）。
+- **错误码稳定**：失败从 `spawn_failed` / `closed` / `command_failed` / `timeout` 中出，不吞异常、不伪成功；pigo 内部 panic 转 `command_failed`。
+- **子进程收割**：`pi_bash` 的 shell 子进程走 `reaper`（裸 `cmd.Run()` 会与 runvm 的 SIGCHLD 收割循环抢子进程、并发下间歇报 `waitid: no child processes`）。已知限制：pigo 内建 agent bash 工具（模型在 `pi_prompt` 里自主跑 bash 时触发）仍是裸 `exec.CommandContext`+`Wait`，依赖层未修；要跑命令请优先用显式 `pi_bash`。
+- **无进程退出即出栈**：pi 是进程内 agent，没有宿主进程可崩；会话靠 `pi_close` 或空闲回收关闭，服务重启后台账只留记录，`stale` 原因附 `target`。
 
 ## 资源
 

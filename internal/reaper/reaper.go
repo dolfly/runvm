@@ -15,6 +15,7 @@
 package reaper
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 )
@@ -22,6 +23,22 @@ import (
 // defaultReaper serves the whole process: there is exactly one runvm process
 // and it needs exactly one reaping loop.
 var defaultReaper = New()
+
+// ExitError reports how a reaped child exited, so a caller can read the exit
+// code without string-matching Wait's message. Code holds the exit code for a
+// normal exit; Signal is non-nil when the child died from a signal (Code is
+// then meaningless).
+type ExitError struct {
+	Code   int
+	Signal os.Signal
+}
+
+func (e *ExitError) Error() string {
+	if e.Signal != nil {
+		return fmt.Sprintf("signal: %s", e.Signal)
+	}
+	return fmt.Sprintf("exit status %d", e.Code)
+}
 
 // Start begins the background reaping loop. It is idempotent and safe to call
 // before spawning the first child; call it at process startup.
