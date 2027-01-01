@@ -32,12 +32,12 @@ runvm 在 `tools/call` 入口加了两道门，给**危险动作**上审批、�
 
 | 动作 | 含义 | runvm 工具映射 |
 |---|---|---|
-| `commit`（提交，含删除） | 写入 / 覆盖 / 删除状态 | `runvm_write`、`runvm_upload`、`runvm_close_all`、`android_close`、`ios_close`、`h5_close` |
+| `commit`（提交，含删除） | 写入 / 覆盖 / 删除状态 | `runvm_write`、`runvm_upload`、`runvm_close_all`、`android_close`、`ios_close`、`h5_close`、`pi_close` |
 | `payment`（支付） | 转移价值 | 暂无 runvm 工具对应；类别保留，引擎支持 `amount` 上下文 |
 | `change_setting`（改设置） | 改变运行时行为 / 配置 | `android_hook`、`android_java_stub` |
 | `install_app`（装东西） | 加载 / 安装代码 | `android_open`、`ios_open` |
 
-纯执行类工具（`android_call` / `ios_call` / `h5_eval` / `h5_wait_for` / `webbrain` / `h5_open`）不属于这四类，由**能力门**的 `shell` 轴把关；只读工具（`runvm_status`、`*_symbols`、`h5_console` 等）既无动作类别也无轴，直接放行。
+纯执行类工具（`android_call` / `ios_call` / `h5_eval` / `h5_wait_for` / `webbrain` / `h5_open` / `pi_open` / `pi_prompt` / `pi_bash`）不属于这四类，由**能力门**的 `shell` 轴把关；只读工具（`runvm_status`、`*_symbols`、`h5_console`、`pi_state`、`pi_events`、`pi_wait` 等）既无动作类别也无轴，直接放行。
 
 **站点语义**：`site` 的含义随工具而定，写规则 / grant 时别混：
 

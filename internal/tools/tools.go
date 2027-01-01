@@ -26,6 +26,7 @@ import (
 	"github.com/dolfly/runvm/internal/mcp"
 	"github.com/dolfly/runvm/internal/namespace"
 	"github.com/dolfly/runvm/internal/persist"
+	"github.com/dolfly/runvm/internal/pi"
 	"github.com/dolfly/runvm/internal/policy"
 	"github.com/dolfly/runvm/internal/resources"
 	"github.com/dolfly/runvm/internal/session"
@@ -46,6 +47,7 @@ type Set struct {
 	Android *session.Store[*android.Session]
 	IOS     *session.Store[*ios.Session]
 	H5      *session.Store[*h5.Session]
+	Pi      *session.Store[*pi.Session]
 
 	// flagsMu guards Limits and startupLimits, so a runtime flag change cannot
 	// race a reaper tick, an h5_open quota check or a runvm_status read.
@@ -138,6 +140,7 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Android:       session.New[*android.Session]("android"),
 		IOS:           session.New[*ios.Session]("ios"),
 		H5:            session.New[*h5.Session]("h5"),
+		Pi:            session.New[*pi.Session]("pi"),
 	}
 	// The stores call back after every add and remove; the ledger follows the
 	// live set without either side knowing about the other's internals.
@@ -600,6 +603,8 @@ func New(version string, limits Limits) (*mcp.Server, *Set) {
 		Policy:  policy.Meta{Axes: policy.AxisShell},
 	})
 
+	s.registerPITools(srv)
+
 	s.registerCatalog(srv)
 	return srv, s
 }
@@ -924,14 +929,14 @@ func (s *Set) reserved() error {
 	if lim.MaxSessions <= 0 {
 		return nil
 	}
-	if n := s.Android.Len() + s.IOS.Len() + s.H5.Len(); n >= lim.MaxSessions {
-		return fmt.Errorf("session limit reached (%d); close one with android_close/ios_close/h5_close or runvm_close_all, "+
+	if n := s.Android.Len() + s.IOS.Len() + s.H5.Len() + s.Pi.Len(); n >= lim.MaxSessions {
+		return fmt.Errorf("session limit reached (%d); close one with android_close/ios_close/h5_close/pi_close or runvm_close_all, "+
 			"or raise RUNVM_MAX_SESSIONS — live sessions: %s", lim.MaxSessions, s.sessionSummary())
 	}
 	return nil
 }
 
-// sweepDead removes h5 sessions whose page host process has already exited.
+// sweepDead removes h5 and pi sessions whose host process has already exited.
 // Each removal is guarded by Store.Delete, so a session is released exactly
 // once no matter how many sweeps race. It also reaps the zombie process.
 func (s *Set) sweepDead() int {
@@ -943,6 +948,16 @@ func (s *Set) sweepDead() int {
 		}
 		if gone, _ := s.closeH5(id); gone {
 			s.recordReclaim("h5", id, "dead")
+			removed++
+		}
+	}
+	for _, id := range s.Pi.IDs() {
+		sess, ok := s.Pi.Get(id)
+		if !ok || sess.Alive() {
+			continue
+		}
+		if gone, _ := s.closePi(id); gone {
+			s.recordReclaim("pi", id, "dead")
 			removed++
 		}
 	}
@@ -973,14 +988,44 @@ func (s *Set) watchH5(id string, sess *h5.Session) {
 	}()
 }
 
+// closePi removes id from the pi store and stops its child process, exactly
+// once. pi_close, the exit watcher, the dead-session sweep and
+// runvm_close_all all converge here; Store.Delete and Session.Close are each
+// idempotent, so concurrent callers cannot double-close.
+func (s *Set) closePi(id string) (bool, error) {
+	sess, gone := s.Pi.Delete(id)
+	if !gone {
+		return false, nil
+	}
+	return true, sess.Close()
+}
+
+// watchPi removes a pi session as soon as its child process exits, without
+// waiting for the next pi_open or the idle reaper to notice.
+func (s *Set) watchPi(id string, sess *pi.Session) {
+	go func() {
+		<-sess.Done()
+		if gone, _ := s.closePi(id); gone {
+			s.recordReclaim("pi", id, "dead")
+		}
+	}()
+}
+
 // sessionSummary lists live sessions in a form the model can act on: which
 // session IDs exist, and for h5 which target each one holds.
 func (s *Set) sessionSummary() string {
-	parts := make([]string, 0, s.Android.Len()+s.IOS.Len()+s.H5.Len())
+	parts := make([]string, 0, s.Android.Len()+s.IOS.Len()+s.H5.Len()+s.Pi.Len())
 	parts = append(parts, s.Android.IDs()...)
 	parts = append(parts, s.IOS.IDs()...)
 	for _, id := range s.H5.IDs() {
 		if sess, ok := s.H5.Get(id); ok {
+			parts = append(parts, fmt.Sprintf("%s (%s)", id, sess.Target()))
+		} else {
+			parts = append(parts, id)
+		}
+	}
+	for _, id := range s.Pi.IDs() {
+		if sess, ok := s.Pi.Get(id); ok {
 			parts = append(parts, fmt.Sprintf("%s (%s)", id, sess.Target()))
 		} else {
 			parts = append(parts, id)
@@ -1048,6 +1093,32 @@ func (s *Set) h5Details() []map[string]any {
 			"state":     state,
 			"profile":   sess.Profile(),
 			"ephemeral": sess.Ephemeral(),
+		})
+	}
+	return out
+}
+
+// piDetails renders each pi session with enough to decide whether to close it:
+// its worktree target, model, last_used, and whether the child is still alive.
+func (s *Set) piDetails() []map[string]any {
+	ids := s.Pi.IDs()
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		sess, ok := s.Pi.Get(id)
+		if !ok {
+			continue
+		}
+		state := "alive"
+		if !sess.Alive() {
+			state = "dead"
+		}
+		out = append(out, map[string]any{
+			"session":   id,
+			"target":    sess.Target(),
+			"model":     sess.Model(),
+			"name":      sess.Name(),
+			"last_used": sess.LastUsed().UTC().Format(time.RFC3339),
+			"state":     state,
 		})
 	}
 	return out
@@ -1122,6 +1193,16 @@ func (s *Set) reap(now time.Time) int {
 			closed++
 		}
 	}
+	for _, id := range s.Pi.IDs() {
+		sess, ok := s.Pi.Get(id)
+		if !ok || !sess.LastUsed().Before(cutoff) {
+			continue
+		}
+		if gone, _ := s.closePi(id); gone {
+			s.recordReclaim("pi", id, "idle")
+			closed++
+		}
+	}
 	return closed
 }
 
@@ -1136,6 +1217,9 @@ func (s *Set) CloseAll() {
 	}
 	for _, w := range s.H5.CloseAll() {
 		_ = w.Close()
+	}
+	for _, p := range s.Pi.CloseAll() {
+		_ = p.Close()
 	}
 }
 
@@ -1176,9 +1260,9 @@ func (s *Set) closeAll(_ context.Context, raw json.RawMessage) (any, error) {
 	if err := decode(raw, &a); err != nil {
 		return nil, err
 	}
-	doAndroid, doIOS, doH5 := false, false, false
+	doAndroid, doIOS, doH5, doPi := false, false, false, false
 	if len(a.Backends) == 0 {
-		doAndroid, doIOS, doH5 = true, true, true
+		doAndroid, doIOS, doH5, doPi = true, true, true, true
 	}
 	for _, b := range a.Backends {
 		switch strings.ToLower(strings.TrimSpace(b)) {
@@ -1188,8 +1272,10 @@ func (s *Set) closeAll(_ context.Context, raw json.RawMessage) (any, error) {
 			doIOS = true
 		case "h5":
 			doH5 = true
+		case "pi":
+			doPi = true
 		default:
-			return nil, fmt.Errorf("runvm_close_all: unknown backend %q (android|ios|h5)", b)
+			return nil, fmt.Errorf("runvm_close_all: unknown backend %q (android|ios|h5|pi)", b)
 		}
 	}
 
@@ -1216,6 +1302,14 @@ func (s *Set) closeAll(_ context.Context, raw json.RawMessage) (any, error) {
 		for _, id := range s.H5.IDs() {
 			if gone, _ := s.closeH5(id); gone {
 				s.recordReclaim("h5", id, "close_all")
+				closed = append(closed, id)
+			}
+		}
+	}
+	if doPi {
+		for _, id := range s.Pi.IDs() {
+			if gone, _ := s.closePi(id); gone {
+				s.recordReclaim("pi", id, "close_all")
 				closed = append(closed, id)
 			}
 		}
@@ -1264,8 +1358,18 @@ func (s *Set) CloseSession(backend, id, reason string) error {
 		}
 		s.recordReclaim("h5", id, reason)
 		return nil
+	case "pi":
+		gone, err := s.closePi(id)
+		if err != nil {
+			return fmt.Errorf("pi_close: %w", err)
+		}
+		if !gone {
+			return fmt.Errorf("pi_close: unknown session %q", id)
+		}
+		s.recordReclaim("pi", id, reason)
+		return nil
 	default:
-		return fmt.Errorf("unknown backend %q (android|ios|h5)", backend)
+		return fmt.Errorf("unknown backend %q (android|ios|h5|pi)", backend)
 	}
 }
 
@@ -1289,6 +1393,9 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 		"h5": map[string]any{
 			"sessions": s.H5.Len(),
 		},
+		"pi": map[string]any{
+			"sessions": s.Pi.Len(),
+		},
 		"limits": map[string]any{
 			"max_sessions": lim.MaxSessions,
 			"idle_timeout": lim.IdleTimeout.String(),
@@ -1297,6 +1404,7 @@ func (s *Set) status(context.Context, json.RawMessage) (any, error) {
 			"android": s.androidDetails(),
 			"ios":     s.iosDetails(),
 			"h5":      s.h5Details(),
+			"pi":      s.piDetails(),
 		},
 		"reclaimed":   s.reclaimedSnapshot(),
 		"monitor":     s.monitorData(),

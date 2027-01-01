@@ -25,17 +25,19 @@ $ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"android_
 
 ```mermaid
 flowchart TB
-  M["模型 / MCP 客户端"] -->|"JSON-RPC 2.0 over stdio"| S["runvm mcp<br/>24 个工具"]
-  S --> REG["session.Store<br/>android-N / ios-N / h5-N"]
+  M["模型 / MCP 客户端"] -->|"JSON-RPC 2.0 over stdio"| S["runvm mcp<br/>31 个工具"]
+  S --> REG["session.Store<br/>android-N / ios-N / h5-N / pi-N"]
   REG --> A["android 后端<br/>in-process"]
   REG --> I["ios 后端<br/>in-process"]
   REG --> H["h5 后端<br/>进程外"]
+  REG --> P["pi 后端<br/>进程外"]
   A --> G["golem emulator<br/>bionic libc + unicorn(purego)"]
   G --> SO[("libfoo.so<br/>AArch64")]
   I --> G
   G --> DY[("libfoo.dylib<br/>Mach-O arm64, no bionic")]
   H -->|"JSONL 管道"| W["runvm web-host<br/>webframe.Frame"]
   W --> K["系统 WebView<br/>WebKitGTK / WKWebView / WebView2"]
+  P -->|"JSONL RPC"| PI["pi --mode rpc<br/>coding agent（worktree）"]
 ```
 
 三层职责分明:
@@ -44,13 +46,15 @@ flowchart TB
 |---|---|---|
 | MCP 传输 | `internal/mcp` | JSON-RPC 2.0、`initialize`/`tools/list`/`tools/call`,零依赖 |
 | 工具与会话 | `internal/tools`、`internal/session` | 参数校验、会话 ID、生命周期 |
-| 后端 | `internal/android`、`internal/ios`、`internal/h5` | 真正加载 .so / .dylib / 真正跑页面 |
+| 后端 | `internal/android`、`internal/ios`、`internal/h5`、`internal/pi` | 真正加载 .so / .dylib / 真正跑页面 / 真正跑 agent |
 
-## 为什么是这两个后端,以及为什么这样接
+## 为什么出进程,以及为什么这样接
 
 **Android 用 golem 而不是 adb/模拟器**:golem 是纯 Go 的 native 库模拟框架,把 bionic(`libc/libm/libdl`)和目标 `.so` 一起映射进一块虚拟地址空间,指令由 unicorn 执行。产物是单个二进制、`CGO_ENABLED=0`,可以在 CI 容器里跑签名/加密这类"必须调 native 才知道结果"的逻辑。runvm 只做会话层:一个会话一个 emulator,串行化调用(golem 的 emulator 不是并发安全的),并发靠多开会话。
 
 **H5 用子进程而不是同进程**:webframe 的 `Frame` 必须建在主 goroutine 上,`Run()` 会一直阻塞它——一个页面独占一个进程。而 MCP 服务器要长期存活并服务多个会话,两者无法共存于一个主线程。所以每个页面是一个 `runvm web-host` 子进程,父子之间走一行一个 JSON 的管道:控制流清晰,页面崩了也不会带走 MCP 服务器。
+
+**Pi 用子进程而不是同进程**:Pi coding agent 自己就是长活的 Node 进程,还要能并行跑多个会话、互不串话——一个 `pi_open` = 一个 `pi --mode rpc` 子进程 = 两根独立管道。runvm 只做适配层:把 Pi 的 JSONL RPC（命令进、`response`/会话事件出）接进 `session.Store`，命令按 `id` 关联、里程碑事件进有界缓冲，错误从固定集合（`spawn_failed`/`not_ready`/`closed`/…）里出。agent 崩了不会带走 MCP 服务器。
 
 **iOS 的 dylib 和 Android 的 `.so` 走同一个模拟器,但不是一个后端**。分流点是**容器格式**而不是扩展名或调用方的意图:golem 自己按魔数选人格(`loader.Sniff`),所以 runvm 只需要在 `android.Open` 之前看一眼——是 Mach-O 就不喂 bionic sysroot、不建 JNI 表,交给 golem 的 Darwin 人格。`android_open` 遇到 Mach-O 也会自动转到这条路上,返回 `ios-N` 会话。诚实的边界是"纯计算":dylib 自己定义的符号能跑;它从 libSystem / Objective-C 导入的东西(`malloc`、`objc_msgSend` …)没有实现,也没有宿主桩可注册(Darwin 的 `ReplaceFns` 还在 golem 的 `internal` 里)。这时分两种情形:直接 `ios_call` 这个符号会明确报「imported but has no implementation」;而 dylib 内部调它,拿到的是 golem 的乐观桩 0(包了 `strlen` 的函数返回 0 而不是长度)。`ios_imports` 读的是 `LC_SYMTAB` 加 bind 流 / chained fixups——也就是 loader 真正用来绑定的那些来源——`ios_open` 的 `system_libs` 则是 `LC_LOAD_DYLIB` 的字面声明。
 
@@ -160,6 +164,13 @@ Linux 依赖:`apt install libwebkit2gtk-4.1-0 xvfb libgl1-mesa-dri`;Unicorn 在 
 | `h5_console` | 取回缓冲的 console 与页面异常 |
 | `h5_screenshot` | 把页面截成 PNG 返回(Linux,需 `visible: true`) |
 | `h5_close` | 关闭页面宿主进程 |
+| `pi_open` | 起一个 Pi coding agent 子进程（`pi --mode rpc`），`cwd` 指向一个 git worktree，返回 `pi-N` |
+| `pi_prompt` | 发提示词，返回 `started`/`queued`/`handled`；`wait:true` 则等到 `agent_settled` 并带回最后文本 |
+| `pi_bash` | 经 Pi 自己的 bash 工具在会话 cwd 跑命令，返回 `output`/`exit_code`/`cancelled`/`truncated` |
+| `pi_wait` | 阻塞到 agent settle（没有更多自主工作） |
+| `pi_state` | 读 Pi 的当前状态（get_state，只读） |
+| `pi_events` | 取回缓冲的里程碑事件并清缓冲 |
+| `pi_close` | 关会话、停子进程 |
 
 参数细节见 [工具参考](docs/tools.md)。请求是**并发处理**的(不同会话互不阻塞),响应按 `id` 对应,可能乱序返回。`android_call` 的 `args` 支持三种形态,一条调用就能覆盖大多数 native 接口:
 
@@ -278,7 +289,7 @@ RUNVM_CONSOLE_USER=admin RUNVM_CONSOLE_PASSWORD=$(openssl rand -hex 16) ./bin/ru
 |---|---|
 | 系统总览 `/` | 后端可用性、限额、活跃会话列表,每 3 秒自动刷新 |
 | 资源管理-检索 `/resources` | 跨类型关键词检索(工具 / 截图 / 文件),结果分组,点击跳到对应子页并选中 |
-| 资源管理-工具 `/resources/tools` | `runvm://tools` 的 24 个工具 + input schema,可检索、可看参数表与 schema |
+| 资源管理-工具 `/resources/tools` | `runvm://tools` 的 31 个工具 + input schema，可检索、可看参数表与 schema |
 | 资源管理-截图 `/resources/screenshots` | `runvm://screenshot/<session>` 的 PNG,列表 + 预览 + 下载 |
 | 资源管理-文件 `/resources/files` | `runvm://files/` 的内置文件浏览器(目录树 + 文件列表 + 按格式打开) |
 | MCP 调试 `/debug` | 调 runvm 自己的 MCP server,但**只读**(见下) |
@@ -347,7 +358,7 @@ make doctor      # 自检要单独构建：golem 靠二进制里的模块路径�
 ```
 cmd/runvm/        入口:mcp / doctor / web-host / version
 internal/mcp/     JSON-RPC 2.0 与工具注册(零依赖)
-internal/tools/   24 个工具的参数校验与调用编排
+internal/tools/   31 个工具的参数校验与调用编排
 internal/session/ 会话注册表(泛型,带 add/remove 钩子)
 internal/persist/ 会话台账 + 浏览器 profile(数据目录、原子写、平台重定向)
 internal/resources/ 可写资源存储(runvm://files/ 背后的磁盘根)
@@ -355,6 +366,7 @@ internal/console/  HTTP 控制台(SPA + 登录鉴权 + 只读 MCP 调试页)
 internal/android/ golem 会话池 + ELF 导出表 + JNI 桩
 internal/ios/     golem 会话池 + Mach-O 导出/导入表(无 JNI)
 internal/h5/      webframe 宿主(子进程)与驱动
+internal/pi/      Pi coding agent 宿主(子进程 JSONL RPC 适配层)
 internal/doctor/  真实探测各后端
 web/              控制台前端(Vite + 原版 TS,产出内嵌进 internal/console/static/dist/)
 ```

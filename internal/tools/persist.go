@@ -11,10 +11,11 @@ import (
 	"github.com/dolfly/runvm/internal/h5"
 	"github.com/dolfly/runvm/internal/ios"
 	"github.com/dolfly/runvm/internal/persist"
+	"github.com/dolfly/runvm/internal/pi"
 	"github.com/dolfly/runvm/internal/session"
 )
 
-// wirePersistence points the three session stores at the ledger. The stores do
+// wirePersistence points the four session stores at the ledger. The stores do
 // not know what persistence is: they call back after every add and remove, and
 // the ledger is rewritten from the live set.
 func (s *Set) wirePersistence() {
@@ -30,6 +31,10 @@ func (s *Set) wirePersistence() {
 		Added:   func(string, *h5.Session) { s.persistChange() },
 		Removed: func(string, *h5.Session) { s.persistChange() },
 	})
+	s.Pi.SetHooks(session.Hooks[*pi.Session]{
+		Added:   func(string, *pi.Session) { s.persistChange() },
+		Removed: func(string, *pi.Session) { s.persistChange() },
+	})
 }
 
 // Restore prepares the set for a fresh process: it moves each id counter past
@@ -43,7 +48,7 @@ func (s *Set) Restore() {
 	if s.Persist == nil {
 		return
 	}
-	var android, ios, h5 int
+	var android, ios, h5, pi int
 	for _, e := range s.Persist.Entries() {
 		n := trailingID(e.ID)
 		switch e.Backend {
@@ -59,11 +64,16 @@ func (s *Set) Restore() {
 			if n > h5 {
 				h5 = n
 			}
+		case "pi":
+			if n > pi {
+				pi = n
+			}
 		}
 	}
 	s.Android.Seed(android)
 	s.IOS.Seed(ios)
 	s.H5.Seed(h5)
+	s.Pi.Seed(pi)
 }
 
 // trailingID returns the numeric suffix of a session id ("h5-12" -> 12), or 0
@@ -111,9 +121,11 @@ func (s *Set) persistChange() {
 
 // ledgerEntries snapshots every live session. The h5 entries carry what a
 // restore needs; the emulators carry a record only, because their state is a
-// process that dies with the server.
+// process that dies with the server. pi entries sit in the middle: the child
+// agent cannot be revived, but its worktree target is recorded so a human or
+// model can reopen it with pi_open.
 func (s *Set) ledgerEntries() []persist.Entry {
-	out := make([]persist.Entry, 0, s.Android.Len()+s.IOS.Len()+s.H5.Len())
+	out := make([]persist.Entry, 0, s.Android.Len()+s.IOS.Len()+s.H5.Len()+s.Pi.Len())
 	for _, id := range s.Android.IDs() {
 		sess, ok := s.Android.Get(id)
 		if !ok {
@@ -144,6 +156,20 @@ func (s *Set) ledgerEntries() []persist.Entry {
 			Reopen:    reopenHint(sess),
 		}
 		out = append(out, e)
+	}
+	for _, id := range s.Pi.IDs() {
+		sess, ok := s.Pi.Get(id)
+		if !ok {
+			continue
+		}
+		out = append(out, persist.Entry{
+			ID:        id,
+			Backend:   "pi",
+			Target:    sess.Target(),
+			CreatedAt: rfc3339(sess.CreatedAt()),
+			LastUsed:  rfc3339(sess.LastUsed()),
+			Ephemeral: true, // a child agent process can never be restored
+		})
 	}
 	return out
 }
@@ -247,6 +273,9 @@ func (s *Set) recordedSessionIsLive(e persist.Entry) bool {
 	case "ios":
 		_, ok := s.IOS.Get(e.ID)
 		return ok
+	case "pi":
+		_, ok := s.Pi.Get(e.ID)
+		return ok
 	}
 	return false
 }
@@ -265,6 +294,11 @@ func staleReason(e persist.Entry, profilesDir string) string {
 		}
 	case "android", "ios":
 		return "emulator state is never persisted; only the record survives a restart"
+	case "pi":
+		if e.Target == "" {
+			return "pi agent process is never persisted; only the record survives a restart"
+		}
+		return fmt.Sprintf("pi agent process is never persisted; call pi_open with cwd %q to bring it back", e.Target)
 	default:
 		return "unknown backend in the ledger; the record is ignored"
 	}
