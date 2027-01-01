@@ -24,12 +24,12 @@ Preconditions:
 - `runvm-mcp.sh start` 已起（回环、无 token）。
 
 - **healthz。** 跑 `runvm-mcp.sh healthz`。stdout 是 `ok`。
-- **tools/list。** 跑 `runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`。`tools` 数组含 24 个名字（`runvm_status`…`webbrain`、`h5_pdf`）。
+- **tools/list。** 跑 `runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`。`tools` 数组 ≥24 个名字，且含 `runvm_status`、`webbrain`、`h5_pdf`。
 - **tools/call。** 跑 `runvm_status`（见 session-status.md）。`result.isError` 为假。
 - **method gate。** 跑 `runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"runvm://agent/tools"}}'`。返回全部工具 schema。
 - **登录页。** 浏览器 GET `http://127.0.0.1:<PORT>/`（未登录）→ 渲染登录页而非资源内容；`/api/*` 数据接口未登录返回 `401`。
 - **登录。** `POST /api/login` `{"username":"<RUNVM_CONSOLE_USER>","password":"<RUNVM_CONSOLE_PASSWORD>"}` → `Set-Cookie` 会话 cookie；再 GET `/resources/files` 返回文件浏览器数据。
-- **证明。** 存 `artifacts/http-console/healthz.txt`、`tools.json`、`agent-tools.json`；`healthz=ok`、`tools` 计数 24、登录后 cookie 命中。
+- **证明。** 存 `artifacts/http-console/healthz.txt`、`tools.json`、`agent-tools.json`；`healthz=ok`、`tools` 计数 ≥24 且含 `webbrain`/`h5_pdf`、登录后 cookie 命中。
 
 ## Gotchas
 

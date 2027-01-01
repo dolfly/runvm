@@ -8,7 +8,7 @@ description: >-
 
 # Verify runvm
 
-runvm 的验证技能：把 runvm 当作被验证的应用，用它的 MCP 协议（HTTP 传输）驱动它、证明行为。runvm 有三种后端（android / ios / h5）与 24 个 MCP 工具；本技能聚焦**不依赖原生引擎/浏览器就能走的 MCP 面**（状态、可写资源、清理），native 与 h5 后端的能力探测交给 `runvm doctor` 与 `runvm selftest`。
+runvm 的验证技能：把 runvm 当作被验证的应用，用它的 MCP 协议（HTTP 传输）驱动它、证明行为。runvm 有三种后端（android / ios / h5）与 ≥24 个 MCP 工具（含 `webbrain`、`h5_pdf`）；本技能聚焦**不依赖原生引擎/浏览器就能走的 MCP 面**（状态、可写资源、清理），native 与 h5 后端的能力探测交给 `runvm doctor` 与 `runvm selftest`。
 
 harness 是 `./runvm-mcp.sh`（本目录），它包住 `bin/runvm http` + `curl`；先 `make build-plain` 出二进制。
 
@@ -53,7 +53,7 @@ skills/verify-runvm/runvm-mcp.sh rpc '{"jsonrpc":"2.0","id":1,"method":"tools/ca
 
 - **doctor 输出**：整段 `✓/✗` 抄录到 `artifacts/doctor.txt`。
 - **healthz**：`artifacts/healthz.txt`，内容 `ok`。
-- **tools/list**：`artifacts/tools.json`，断言 `tools` 数组含 24 个名字（含 `webbrain`、`h5_pdf`）。
+- **tools/list**：`artifacts/tools.json`，断言 `tools` 数组 ≥24 个且含必需工具（`webbrain`、`h5_pdf`）——不写死总数，工具增删不失效。
 - **写资源**：`runvm_write` 的响应（`uri/bytes/sha256`）落到 `artifacts/write.json`；随后 `resources/read` 读回同一内容，落到 `artifacts/read.json`，**两处 sha256 一致**才算「写 + 持久化」成立。
 - **清理后证据仍在**：`runvm_close_all` + `runvm-mcp.sh stop` 之后，`artifacts/` 里这些文件必须还在——cleanup 吃掉证据即失败。
 
